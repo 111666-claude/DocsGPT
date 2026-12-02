@@ -1829,6 +1829,7 @@
       "triggerLabel_many": "Connaissances, {{formatted}} sélectionnées",
       "triggerLabel_one": "Connaissances, {{formatted}} sélectionnée",
       "triggerLabel_other": "Connaissances, {{formatted}} sélectionnées",
+      "unverified": "La référence [{{num}}] ne correspond à aucune source de cette réponse",
       "view_more_many": "{{count}} autres sources",
       "view_more_one": "{{count}} autre source",
       "view_more_other": "{{count}} autres sources",

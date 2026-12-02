@@ -1829,6 +1829,7 @@
       "triggerLabel_many": "Conocimiento, {{formatted}} seleccionadas",
       "triggerLabel_one": "Conocimiento, {{formatted}} seleccionada",
       "triggerLabel_other": "Conocimiento, {{formatted}} seleccionadas",
+      "unverified": "La cita [{{num}}] no coincide con ninguna fuente de esta respuesta",
       "view_more_many": "Ver {{count}} fuentes más",
       "view_more_one": "Ver {{count}} fuente más",
       "view_more_other": "Ver {{count}} fuentes más",

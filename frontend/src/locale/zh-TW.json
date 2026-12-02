@@ -1774,6 +1774,7 @@
       "title": "來源",
       "triggerLabel_one": "知識庫，已選 {{formatted}} 個",
       "triggerLabel_other": "知識庫，已選 {{formatted}} 個",
+      "unverified": "引用 [{{num}}] 與此回答使用的任何來源都不相符",
       "view_more": "查看更多 {{count}} 個來源",
       "withheld": "已扣下",
       "withheldNote": "此代理的防護規則將其排除在回答之外：其中可能含有提示詞注入。"

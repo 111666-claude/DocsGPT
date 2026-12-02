@@ -1774,6 +1774,7 @@
       "title": "ソース",
       "triggerLabel_one": "ナレッジ、{{formatted}} 件選択中",
       "triggerLabel_other": "ナレッジ、{{formatted}} 件選択中",
+      "unverified": "引用 [{{num}}] はこの回答で使われたどのソースとも一致しません",
       "view_more": "さらに{{count}}個のソース",
       "withheld": "除外済み",
       "withheldNote": "このエージェントのガードレールにより回答から除外されました。プロンプトインジェクションを含む可能性があります。"

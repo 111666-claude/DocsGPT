@@ -1804,6 +1804,7 @@
       "title": "Sources",
       "triggerLabel_one": "Knowledge, {{formatted}} selected",
       "triggerLabel_other": "Knowledge, {{formatted}} selected",
+      "unverified": "Citation [{{num}}] doesn't match any source used for this answer",
       "view_more_one": "{{count}} more source",
       "view_more_other": "{{count}} more sources",
       "withheld": "Withheld",

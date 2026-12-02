@@ -180,6 +180,33 @@ export default function MarkdownAnswer({
         if (sandboxLink.kind === 'artifact') {
           return renderArtifactChip(sandboxLink.artifact, children);
         }
+        if (href?.startsWith('#cite-unverified-')) {
+          // The backend marked this number: no source of this turn backs it.
+          // It must stay inert — linking it anywhere would point the user at
+          // evidence the model never had. Checked before `#cite-`, whose
+          // prefix it shares.
+          const num = href.replace('#cite-unverified-', '');
+          return (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  shape="pill"
+                  aria-disabled="true"
+                  aria-label={t('conversation.sources.unverified', { num })}
+                  className="mx-0.5 h-5 min-w-5 cursor-help"
+                >
+                  {num}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {t('conversation.sources.unverified', { num })}
+              </TooltipContent>
+            </Tooltip>
+          );
+        }
         if (href?.startsWith('#cite-')) {
           const num = href.replace('#cite-', '');
           const sourceIdx = parseInt(num, 10) - 1;

@@ -1783,6 +1783,7 @@
       "title": "Quellen",
       "triggerLabel_one": "Wissen, {{formatted}} ausgewählt",
       "triggerLabel_other": "Wissen, {{formatted}} ausgewählt",
+      "unverified": "Quellenangabe [{{num}}] passt zu keiner Quelle dieser Antwort",
       "view_more_one": "{{count}} weitere Quelle",
       "view_more_other": "{{count}} weitere Quellen",
       "withheld": "Zurückgehalten",

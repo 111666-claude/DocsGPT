@@ -1875,6 +1875,7 @@
       "triggerLabel_many": "Знания, выбрано: {{formatted}}",
       "triggerLabel_one": "Знания, выбрано: {{formatted}}",
       "triggerLabel_other": "Знания, выбрано: {{formatted}}",
+      "unverified": "Ссылка [{{num}}] не соответствует ни одному источнику этого ответа",
       "view_more_few": "ещё {{count}} источника",
       "view_more_many": "ещё {{count}} источников",
       "view_more_one": "ещё {{count}} источник",

@@ -20,6 +20,7 @@ from docsgpt.agents.attachment_budget import (
 )
 from docsgpt.agents.attachment_dispatch import AttachmentDispatch
 from docsgpt.agents.cannot_complete import CANNOT_COMPLETE_MARKER
+from docsgpt.agents.citation_filter import CitationStreamValidator
 from docsgpt.agents.context_overflow import SAFETY_SHARE, ContextOverflowError, turn_message_budget
 from docsgpt.agents.turn_capabilities import TurnCapabilities, build_turn_capabilities
 from docsgpt.agents.tools import ask_user
@@ -3178,7 +3179,54 @@ class BaseAgent(ABC):
             log_context.stacks.append({"component": "llm_handler", "data": data})
         return resp
 
+    def _citation_validator(self) -> Optional[CitationStreamValidator]:
+        """The output-layer citation check for this turn, or ``None``.
+
+        Active only when the turn numbers its sources (the search tools share
+        a registry seeded from the pre-fetched documents); a ``None`` registry
+        — a research run, which keeps its own numbering — means nothing to
+        validate against. The count is read lazily, so a source a search tool
+        adds mid-stream becomes citable from then on.
+        """
+        executor = getattr(self, "tool_executor", None)
+        if executor is None:
+            return None
+        if not isinstance(getattr(executor, "citation_registry", None), list):
+            return None
+
+        def authorized_count() -> int:
+            registry = getattr(executor, "citation_registry", None)
+            return len(registry) if isinstance(registry, list) else 0
+
+        return CitationStreamValidator(authorized_count)
+
     def _handle_response(self, response, tools_dict, messages, log_context):
+        """Yield the response's events with citations checked on the way out.
+
+        Only ``[n]`` numbers this turn's sources authorize may reach the
+        client as citations; anything else is rewritten to the unverified
+        marker before it is emitted, journalled or saved, so the streamed
+        text, the saved answer and a replayed history all agree. Structured
+        (JSON-schema) output is not prose and is passed through untouched.
+        """
+        events = self._handle_response_events(response, tools_dict, messages, log_context)
+        validator = self._citation_validator()
+        if validator is None:
+            yield from events
+            return
+        for event in events:
+            text = event.get("answer") if isinstance(event, dict) else None
+            if isinstance(text, str) and not event.get("structured"):
+                emit = validator.feed(text)
+                if emit:
+                    yield {**event, "answer": emit}
+            else:
+                yield event
+        tail = validator.flush()
+        if tail:
+            yield {"answer": tail}
+
+    def _handle_response_events(self, response, tools_dict, messages, log_context):
         is_structured_output = (
             self.json_schema is not None
             and hasattr(self.llm, "_supports_structured_output")
