@@ -26,6 +26,7 @@ from docsgpt.agents.tool_pins import (
     sent_arguments,
 )
 from docsgpt.agents.questions import QuestionsInvalid, normalize_questions
+from docsgpt.agents.tool_result_budget import result_policy
 from docsgpt.agents.tools import ask_user
 from docsgpt.agents.tools.report_cannot_complete import REPORT_CANNOT_COMPLETE
 from docsgpt.agents.tools.tool_action_parser import ToolActionParser
@@ -812,6 +813,14 @@ class ToolExecutor:
         # every call in the foreground.
         self.background = None
         self._name_to_tool: Dict[str, Tuple[str, str]] = {}
+        # The tool row and action name behind each LLM-visible name, for
+        # reading an action's result settings without an execution entry.
+        self._actions_by_llm_name: Dict[str, Tuple[Dict, str]] = {}
+        # Per-call result settings (``result_max_tokens`` / ``result_fields``)
+        # recorded by ``execute`` for the LLM handler's bounded copy. Kept off
+        # the tool-call payload so the stream and the stored conversation do
+        # not carry it.
+        self._result_policies: Dict[str, Dict[str, Any]] = {}
         # Per-NAME failure counts for invented tool names this turn. After
         # ``UNRESOLVABLE_CALL_LIMIT`` the model is handed a directive message
         # instead of the generic error; this is a prompt-level nudge, not a hard
@@ -1230,6 +1239,8 @@ class ToolExecutor:
         # Pass 2: assign LLM-visible names and build mappings
         self._name_to_tool = {}
         self._tool_to_name = {}
+        self._actions_by_llm_name: Dict[str, Tuple[Dict, str]] = {}
+        self._result_policies = {}
         all_llm_names: set = set()
 
         # Connection tools that share an action name are told apart by what
@@ -1276,6 +1287,9 @@ class ToolExecutor:
             all_llm_names.add(llm_name)
             self._name_to_tool[llm_name] = (tool_id, action_name)
             self._tool_to_name[(tool_id, action_name)] = llm_name
+            # Resolving a call name to its action's result settings on a path
+            # that has no execution entry (a resume, history replay).
+            self._actions_by_llm_name[llm_name] = (tools_dict[tool_id], action_name)
 
             if is_client:
                 params = action.get("parameters", {})
@@ -1791,6 +1805,81 @@ class ToolExecutor:
     def _is_ask_user(tool_data: Dict) -> bool:
         """Whether ``tool_data`` is the server-attached ``ask_user`` tool (a client tool of that name is not)."""
         return tool_data.get("name") == ask_user.ASK_USER and not tool_data.get("client_side")
+
+    @staticmethod
+    def _action_definition(tool_data: Dict, action_name: str) -> Dict:
+        """One action's stored definition, in either tool shape.
+
+        Args:
+            tool_data: The tool row from the turn's ``tools_dict``.
+            action_name: The action's internal name.
+
+        Returns:
+            The stored action (an api_tool keeps them under
+            ``config["actions"]``), or ``{}`` when it cannot be found.
+        """
+        if tool_data.get("name") == "api_tool":
+            actions = (tool_data.get("config") or {}).get("actions")
+            if isinstance(actions, dict):
+                action = actions.get(action_name)
+                return action if isinstance(action, dict) else {}
+            return {}
+        return next(
+            (a for a in tool_data.get("actions") or [] if isinstance(a, dict) and a.get("name") == action_name),
+            {},
+        )
+
+    @classmethod
+    def _action_result_policy(cls, tool_data: Dict, action_name: str) -> Optional[Dict[str, Any]]:
+        """The per-action result settings for one call, or None when unset.
+
+        Args:
+            tool_data: The tool row from the turn's ``tools_dict``.
+            action_name: The action's internal name.
+
+        Returns:
+            ``{"max_tokens": int | None, "fields": [...]}`` when the action
+            sets either key, else None (the global cap and every field).
+        """
+        policy = result_policy(cls._action_definition(tool_data, action_name))
+        if policy.max_tokens is None and not policy.fields:
+            return None
+        return {"max_tokens": policy.max_tokens, "fields": list(policy.fields)}
+
+    def result_policy_for_call(self, call_id: Optional[str], llm_name: str = "") -> Optional[Dict[str, Any]]:
+        """The per-action result settings recorded for one call.
+
+        Args:
+            call_id: The call's id, or None.
+            llm_name: The name the model called the action by, tried when the
+                call id has no recorded execution (a resume, history replay).
+
+        Returns:
+            The policy dict, or None when the action set none.
+        """
+        if call_id and call_id in self._result_policies:
+            return self._result_policies[call_id]
+        return self.result_policy_for_name(llm_name) if llm_name else None
+
+    def result_policy_for_name(self, llm_name: str) -> Optional[Dict[str, Any]]:
+        """The per-action result settings behind an LLM-visible call name.
+
+        Used where a call is bounded without having gone through
+        :meth:`execute` in this process (a resume, history replay): the name
+        resolves through :meth:`prepare_tools_for_llm`'s mapping.
+
+        Args:
+            llm_name: The name the model called the action by.
+
+        Returns:
+            The policy dict, or None when the action set none or the name is
+            unknown to this turn.
+        """
+        resolved = self._actions_by_llm_name.get(llm_name)
+        if resolved is None:
+            return None
+        return self._action_result_policy(resolved[0], resolved[1])
+
 
     def _ask_user_check(self, arguments: Dict) -> Tuple[Optional[str], Optional[str], Optional[str], List[Dict]]:
         """Whether an ``ask_user`` call may ask, and its questions normalized.
@@ -2358,6 +2447,14 @@ class ToolExecutor:
         if resolved is not None and resolved.connector_key:
             tool_call_data["connector_key"] = resolved.connector_key
             tool_call_data["connector_name"] = resolved.connector_name
+        # What this action allows its LLM copy to look like (``result_max_tokens``
+        # / ``result_fields``); absent keys inherit the global cap and keep every
+        # field. Kept beside the call (not on its payload) for the LLM handler.
+        policy = self._action_result_policy(tool_data, action_name)
+        if policy is not None:
+            self._result_policies[call_id] = policy
+        else:
+            self._result_policies.pop(call_id, None)
         # Surface the device id on remote_device tool-call events so the
         # approval UI can wire up the sticky "don't ask again" button.
         if tool_data.get("name") == "remote_device":

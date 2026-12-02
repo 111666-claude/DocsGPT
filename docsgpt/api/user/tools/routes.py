@@ -20,6 +20,7 @@ from docsgpt.agents.default_tools import (
 )
 from docsgpt.agents.tool_executor import API_TOOL_SECRET_SECTIONS, API_TOOL_SECRETS_KEY
 from docsgpt.agents.tool_pins import iter_parameters, llm_fills, merge_submitted_actions, PinChangeRefused
+from docsgpt.agents.tool_result_budget import validate_result_settings
 from docsgpt.agents.tools.spec_parser import parse_spec
 from docsgpt.agents.tools.tool_manager import ToolManager
 from docsgpt.api import api
@@ -679,6 +680,32 @@ def check_api_tool_fixed_values(
     """
     if not holds_owner_rights(ra) and _api_tool_fixed_values_changed(new_config or {}, existing_config or {}):
         raise AccessDenied(403, _FIXED_VALUES_OWNER_ONLY)
+
+
+def _result_setting_refusal(config: Optional[dict]):
+    """Refuse an api_tool save whose actions carry invalid result settings.
+
+    ``result_max_tokens`` and ``result_fields`` are read at run time by
+    ``docsgpt.agents.tool_result_budget``; a malformed value would otherwise
+    be stored and silently ignored.
+
+    Args:
+        config: The incoming ``config``.
+
+    Returns:
+        A 400 response naming the action, or None when every action is valid.
+    """
+    actions = (config or {}).get("actions")
+    if not isinstance(actions, dict):
+        return None
+    for name, action in actions.items():
+        try:
+            validate_result_settings(action)
+        except ValueError as err:
+            return make_response(
+                jsonify({"success": False, "message": f"Action '{name}': {err}"}), 400
+            )
+    return None
 
 
 def _prepare_tool_config(tool_doc: dict, new_config: dict, config_requirements: dict) -> dict:
@@ -1697,6 +1724,9 @@ class UpdateTool(Resource):
                         return refused
                     if tool_name == "api_tool":
                         check_api_tool_fixed_values(ra, data["config"], existing_config)
+                        refused = _result_setting_refusal(data["config"])
+                        if refused is not None:
+                            return refused
                     if tool_name == "api_tool" and not _api_tool_config_needs_credentials(
                         data["config"], existing_config
                     ):

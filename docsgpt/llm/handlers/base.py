@@ -27,7 +27,7 @@ _FINALIZE_INSTRUCTION = (
 )
 
 
-def _bound_tool_response_for_llm(tool_response: Any) -> Any:
+def _bound_tool_response_for_llm(tool_response: Any, policy: Optional[Dict[str, Any]] = None) -> Any:
     """Cap a single tool result before it enters the LLM message array.
 
     One uncapped web page / API response has produced multi-hundred-KB tool
@@ -36,33 +36,71 @@ def _bound_tool_response_for_llm(tool_response: Any) -> Any:
     prod up to a 14M-token estimated prompt). The durability journal and
     the persisted conversation keep the FULL result (bounded separately at
     persistence); only the copy handed to the model is truncated here.
+
+    ``policy`` is a tool action's own result settings (``result_max_tokens``
+    / ``result_fields``, see ``docsgpt.agents.tool_result_budget``). Its cap
+    replaces the global one for this call; without it the global
+    ``TOOL_RESULT_MAX_TOKENS`` applies. JSON results are bounded
+    structurally — whole records, in order, with a note saying what was left
+    out — and only non-JSON text falls back to the head/tail trim.
     """
     from docsgpt.core.settings import settings
-    from docsgpt.utils import num_tokens_from_string
+    from docsgpt.agents.tool_result_budget import bound_tool_result_for_llm
 
-    max_tokens = int(settings.TOOL_RESULT_MAX_TOKENS or 0)
-    if max_tokens <= 0:
+    action_cap = (policy or {}).get("max_tokens")
+    max_tokens = int(action_cap) if action_cap is not None else int(settings.TOOL_RESULT_MAX_TOKENS or 0)
+    fields = tuple((policy or {}).get("fields") or ())
+    if max_tokens <= 0 and not fields:
         return tool_response
-    text = tool_response if isinstance(tool_response, str) else str(tool_response)
-    tokens = num_tokens_from_string(text)
-    if tokens <= max_tokens:
+
+    bounded = bound_tool_result_for_llm(tool_response, max_tokens=max_tokens, fields=fields)
+    if bounded is tool_response:
         return tool_response
-    chars_per_token = len(text) / tokens if tokens > 0 else 4
-    target_chars = int(max_tokens * chars_per_token * 0.95)
-    keep = int(target_chars * 0.4)
-    marker = (
-        f"\n\n[... tool result truncated: {tokens:,} tokens exceeded the "
-        f"{max_tokens:,}-token per-result limit ...]\n\n"
-    )
-    if keep <= 0:
-        # ``text[-0:]`` would return the WHOLE string, not nothing.
-        return marker.strip()
     logger.warning(
         "Tool result truncated from %s to ~%s tokens before LLM handoff",
-        tokens,
-        max_tokens,
+        _result_tokens(tool_response),
+        max_tokens or "unbounded",
     )
-    return text[:keep] + marker + text[-keep:]
+    return bounded
+
+
+def _result_tokens(value: Any) -> int:
+    """Token count of a tool result as it would be sent (JSON-serialized)."""
+    from docsgpt.utils import num_tokens_from_string
+
+    if isinstance(value, str):
+        return num_tokens_from_string(value)
+    try:
+        text = json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        text = str(value)
+    return num_tokens_from_string(text)
+
+
+def _result_policy_for_call(agent: Any, call: Any) -> Optional[Dict[str, Any]]:
+    """The result settings of the action ``call`` resolves to, if any.
+
+    The executor records the action's ``result_max_tokens`` /
+    ``result_fields`` per call when it runs one. A call whose id the executor
+    never saw (a resumed or replayed call) is matched by its LLM-visible
+    action name on the turn's tool list instead, so the policy holds on
+    resume and history replay as it did on the original call.
+
+    Args:
+        agent: The agent whose executor ran the call.
+        call: The tool call whose result is being bounded.
+
+    Returns:
+        The policy dict, or None when the action set none.
+    """
+    executor = getattr(agent, "tool_executor", None)
+    resolver = getattr(executor, "result_policy_for_call", None)
+    if not callable(resolver):
+        return None
+    call_id = getattr(call, "id", None)
+    name = getattr(call, "name", "")
+    policy = resolver(call_id, name if isinstance(name, str) else "")
+    return policy if isinstance(policy, dict) else None
 
 
 @dataclass
@@ -1876,8 +1914,11 @@ class LLMHandler(ABC):
                         tool_response, call_id = e.value
                         break
                 # The journal / persisted conversation received the full
-                # result inside the executor; the model gets a bounded copy.
-                tool_response = _bound_tool_response_for_llm(tool_response)
+                # result inside the executor; the model gets a bounded copy,
+                # under this action's own budget when it sets one.
+                tool_response = _bound_tool_response_for_llm(
+                    tool_response, _result_policy_for_call(agent, call)
+                )
 
                 # Standard internal format: assistant message with tool_calls array
                 args_str = (

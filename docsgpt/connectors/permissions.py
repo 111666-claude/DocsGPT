@@ -93,7 +93,10 @@ def apply_permission(action: dict, permission: str) -> dict:
 
 
 def apply_default_permissions(
-    tool_name: Optional[str], actions: list[dict], enabled: Collection[str] = (),
+    tool_name: Optional[str],
+    actions: list[dict],
+    enabled: Collection[str] = (),
+    previous: Optional[list[dict]] = None,
 ) -> list[dict]:
     """Stamp ``access`` on each action and default writes to needing approval.
 
@@ -103,14 +106,31 @@ def apply_default_permissions(
         enabled: When given, the only actions that start on; the rest start
             "Off". An MCP preset with more tools than a model takes in one
             request (Alpha Vantage's 133) names its core ones here.
+        previous: The stored actions, when re-discovering a tool. An action
+            that still exists keeps its owner-set result budget and field
+            selection (``result_max_tokens`` / ``result_fields``), which are
+            not part of the discovery metadata.
 
     Returns:
         The stamped actions.
     """
+    carried = {
+        action.get("name"): {
+            key: action[key]
+            for key in ("result_max_tokens", "result_fields")
+            if key in action
+        }
+        for action in previous or []
+        if isinstance(action, dict) and action.get("name")
+    }
     stamped = []
     for action in actions:
         access = action_access(tool_name, action)
         updated = {**action, "access": access}
+        # A re-discovery keeps the owner's result settings (``carry_pins``
+        # carries them too; a caller that skips it still gets them here).
+        for key, value in carried.get(action.get("name"), {}).items():
+            updated.setdefault(key, value)
         if access == ACCESS_WRITE:
             updated["require_approval"] = True
         if enabled and action.get("name") not in enabled:

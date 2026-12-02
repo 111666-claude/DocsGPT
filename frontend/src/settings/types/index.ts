@@ -277,6 +277,11 @@ export type UserToolType = {
     };
     active: boolean;
     require_approval?: boolean;
+    // Token cap for this action's result as the model reads it; 0/absent
+    // inherits the server-wide TOOL_RESULT_MAX_TOKENS.
+    result_max_tokens?: number;
+    // Fields kept on each record of a structured result; absent keeps all.
+    result_fields?: string[];
     // Read or write, set on tools that come from a connection.
     access?: 'read' | 'write';
     // An MCP action's description score, while Admin › Guardrails warns on them.
@@ -294,6 +299,11 @@ export type APIActionType = {
   body: ParameterGroupType;
   active: boolean;
   require_approval?: boolean;
+  // Token cap for this action's result as the model reads it; 0/absent
+  // inherits the server-wide TOOL_RESULT_MAX_TOKENS.
+  result_max_tokens?: number;
+  // Fields kept on each record of a structured result; absent keeps all.
+  result_fields?: string[];
   body_content_type?:
     | 'application/json'
     | 'application/x-www-form-urlencoded'

@@ -40,6 +40,7 @@ from docsgpt.decisions import record as decision_record
 from docsgpt.llm.handlers.base import (
     ToolCall,
     _bound_tool_response_for_llm,
+    _result_policy_for_call,
     take_tool_images,
 )
 from docsgpt.llm.tool_images import IMAGES_KEY, reads_images, replayed_result, split_content
@@ -906,7 +907,9 @@ class BaseAgent(ABC):
                     }
                 # Same per-result cap as the in-loop path
                 # (handle_tool_calls); the journal keeps the full result.
-                tool_response = _bound_tool_response_for_llm(tool_response)
+                tool_response = _bound_tool_response_for_llm(
+                    tool_response, _result_policy_for_call(self, tc)
+                )
                 messages.append(
                     take_tool_images(self.tool_executor, self.llm_handler.create_tool_message(tc, tool_response))
                 )
@@ -957,7 +960,9 @@ class BaseAgent(ABC):
                 tool_message = self.llm_handler.create_tool_message(
                     # Client-supplied results get the same per-result
                     # cap as server-side tool executions.
-                    tc, _bound_tool_response_for_llm(result_str)
+                    tc, _bound_tool_response_for_llm(
+                        result_str, _result_policy_for_call(self, tc)
+                    )
                 )
                 if images:
                     tool_message[IMAGES_KEY] = images

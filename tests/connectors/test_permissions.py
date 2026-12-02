@@ -88,3 +88,22 @@ class TestPermissions:
     def test_defaults_without_enabled_leave_every_action_on(self):
         stamped = p.apply_default_permissions("mcp_tool", [{"name": "search"}, {"name": "list_pages"}])
         assert all(p.action_permission(action) == "always" for action in stamped)
+
+    def test_defaults_keep_an_actions_result_settings(self):
+        """Re-discovery returns metadata without the owner's result settings."""
+        stamped = p.apply_default_permissions(
+            "mcp_tool",
+            [{"name": "list_pages", "description": "fresh"}],
+            previous=[{"name": "list_pages", "result_max_tokens": 300, "result_fields": ["id"]}],
+        )
+        assert stamped[0]["result_max_tokens"] == 300
+        assert stamped[0]["result_fields"] == ["id"]
+        assert stamped[0]["access"] == "read"
+
+    def test_new_actions_get_no_result_settings(self):
+        stamped = p.apply_default_permissions(
+            "mcp_tool",
+            [{"name": "new_tool"}],
+            previous=[{"name": "old_tool", "result_max_tokens": 300}],
+        )
+        assert "result_max_tokens" not in stamped[0]

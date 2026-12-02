@@ -142,6 +142,17 @@ DocsGPT treats an action by its HTTP method: `GET`, `HEAD` and `OPTIONS` are rea
 - **API keys, widgets and public links.** Someone who uses the agent through its API key, the chat widget or its public link can't approve on your behalf. So a write action that sends a header or query value you saved (a key or token) is refused for them unless you allow it in the agent's **Access Details > Changes others can make as you**. An allowed action then runs without asking. Reads, and actions that send no saved value, are not limited. See [Letting API callers make changes](/API/agent-api#letting-api-callers-make-changes) and [Agents used through an API key](/Sources/Connectors#agents-used-through-an-api-key).
 - **Webhooks and schedules.** Nobody can approve during a [webhook](/API/webhooks#how-a-webhook-run-behaves) or scheduled run, so an action with **Approval** on is skipped there, unless the schedule lists the tool in its `tool_allowlist`.
 
+## Result budget and fields
+
+A large API response (hundreds of records) is cut down before the model reads it, so the turn does not overflow its context window. Each action can set two optional values on its own:
+
+- **`result_max_tokens`** — the token budget for this action's result as the model sees it. It replaces the instance-wide `TOOL_RESULT_MAX_TOKENS` for this action; `0` or no value inherits the global cap. The full result is still kept in the conversation record and the tool-call journal.
+- **`result_fields`** — a list of field names to keep on each record, such as `["id", "title", "status"]`. Records are narrowed to these fields before the budget is measured, so the model is never shown — or told it has seen — fields you did not select. No value keeps every field.
+
+When a JSON result exceeds the budget, the copy the model reads stays valid JSON: the records that fit are kept whole and in their original order, the API wrapper (`status_code`, `message`) is preserved (a bare list is wrapped in an object with `items`), and a `_truncation` block reports how many records were omitted, the total, the fields included, and any string values that were shortened (with their paths). A result that is not JSON falls back to a bounded head-and-tail trim with a note.
+
+The same keys apply to every tool's actions, not only API tools: set them on an action's JSON in the tool's stored actions. The model is told explicitly that omitted records and shortened strings are not evidence it has seen.
+
 ## Advanced Tips and Best Practices
 
 **Clear Description is the Key:** The LLM relies heavily on the `Description` field of the API action and its parameters. Make them unambiguous and action-oriented. Clearly state what the tool does and what kind of input it expects (even if implicitly through parameter descriptions). 

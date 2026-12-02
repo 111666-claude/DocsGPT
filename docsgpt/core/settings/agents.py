@@ -52,7 +52,11 @@ class AgentSettings(SettingsGroup):
     TOOL_RESULT_MAX_TOKENS: int = Field(
         default=20000,
         ge=0,
-        description="Cap on one tool result entering the LLM context (0 disables); journal and DB keep it whole.",
+        description=(
+            "Cap on one tool result entering the LLM context (0 disables); journal and DB keep it whole. A tool "
+            "action's own result_max_tokens replaces this for that action, and its result_fields narrows what the "
+            "model is shown."
+        ),
     )
 
     # Chat attachments.

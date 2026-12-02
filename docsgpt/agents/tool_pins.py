@@ -16,6 +16,8 @@ from __future__ import annotations
 import copy
 from typing import Any, Iterable, Mapping, Optional
 
+from docsgpt.agents.tool_result_budget import validate_result_settings as _validate_result_settings
+
 #: The places an action keeps parameter schemas: ``parameters`` for ordinary
 #: tools and MCP, the other three for ``api_tool`` requests.
 PARAM_SECTIONS = ("query_params", "headers", "body", "parameters")
@@ -219,7 +221,10 @@ class PinChangeRefused(PermissionError):
     """Someone other than the tool's owner tried to change a fixed value."""
 
 
-_ACTION_KEYS = ("active", "require_approval", "description")
+_ACTION_KEYS = ("active", "require_approval", "description", "result_max_tokens", "result_fields")
+#: Action keys that carry a non-boolean value (everything else in
+#: :data:`_ACTION_KEYS` is stored as a flag).
+_RESULT_SETTING_KEYS = ("result_max_tokens", "result_fields")
 _PARAM_KEYS = ("filled_by_llm", "value", "description")
 
 
@@ -277,7 +282,11 @@ def merge_submitted_actions(stored: list, submitted: Any, *, may_change_pins: bo
                 value = entry[key]
                 if key == "description" and not isinstance(value, str):
                     raise ValueError("description must be text")
-                result[key] = bool(value) if key != "description" else value
+                if key in _RESULT_SETTING_KEYS:
+                    result[key] = value
+                else:
+                    result[key] = bool(value)
+        _validate_result_settings(result)
         for section in PARAM_SECTIONS:
             sent = _properties(entry, section)
             if not sent:
@@ -314,11 +323,17 @@ def carry_pins(previous: Optional[Mapping], fresh: Mapping) -> dict:
     """Copy fixed values from an action's old copy onto its re-discovered one.
 
     Parameters that still exist keep ``filled_by_llm`` and ``value``; removed
-    ones are gone with the new schema.
+    ones are gone with the new schema. The owner's result settings
+    (``result_max_tokens`` / ``result_fields``) are carried too: they are set
+    in the tool's settings, not in the metadata discovery returns, so a
+    re-discovery would otherwise reset them.
     """
     result = copy.deepcopy(dict(fresh))
     if not previous:
         return result
+    for key in _RESULT_SETTING_KEYS:
+        if key in previous:
+            result[key] = copy.deepcopy(previous[key])
     old = {(section, name): details for section, name, details in iter_parameters(previous)}
     for section, name, details in iter_parameters(result):
         before = old.get((section, name))

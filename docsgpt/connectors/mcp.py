@@ -160,7 +160,10 @@ def _rediscover(user_id: str, connection: dict, tool: dict, config: dict) -> tup
     scan = tool_descriptions.score_actions(discovered)
     definition = catalog.get_definition(catalog.connector_key_for_row(connection))
     fresh = apply_default_permissions(
-        "mcp_tool", service._transform_actions(discovered), definition.default_actions if definition else (),
+        "mcp_tool",
+        service._transform_actions(discovered),
+        definition.default_actions if definition else (),
+        previous=tool.get("actions") or [],
     )
     previous = {a.get("name"): a for a in (tool.get("actions") or []) if isinstance(a, dict)}
     merged = []

@@ -54,6 +54,7 @@ from docsgpt.agents.default_tools import (
     synthesize_tool_by_name,
     synthesized_tool_name_for_id,
 )
+from docsgpt.agents.tool_result_budget import validate_result_settings
 from docsgpt.api import api
 from docsgpt.api.pat.rules import allowed_ids
 from docsgpt.api.pat.tokens import is_pat
@@ -403,6 +404,8 @@ _API_ACTION_SAFE_KEYS = (
     "method",
     "active",
     "require_approval",
+    "result_max_tokens",
+    "result_fields",
     "body_content_type",
     "body_encoding_rules",
 )
@@ -497,6 +500,12 @@ def _sanitize_api_tool_actions(raw, tool_label: str, warnings: list) -> dict:
                 f"{', '.join(pinned_empty)} don't travel in the file; set them "
                 "in the tool's settings or the request will omit them"
             )
+        try:
+            validate_result_settings(action)
+        except ValueError as err:
+            warnings.append(f"Tool '{tool_label}' action '{name}': {err}; result settings dropped")
+            action.pop("result_max_tokens", None)
+            action.pop("result_fields", None)
         out[str(name)] = action
     return out
 
@@ -518,6 +527,10 @@ def _export_action_overrides(actions) -> list:
         if action.get("active", True) is False:
             override["active"] = False
             customized = True
+        for key in ("result_max_tokens", "result_fields"):
+            if key in action:
+                override[key] = copy.deepcopy(action[key])
+                customized = True
         for param_type in _ACTION_PARAM_TYPES:
             section = action.get(param_type)
             props = section.get("properties") if isinstance(section, dict) else None
@@ -564,6 +577,20 @@ def _apply_action_overrides(base_actions: list, overrides, tool_type: str, warni
             continue
         if override.get("active") is False:
             action["active"] = False
+        # The result budget and field selection are settings, not schema: take
+        # them from the file when present, with the same validation as a save.
+        # A bad value is dropped with a warning rather than failing the import.
+        added = {key: copy.deepcopy(override[key]) for key in ("result_max_tokens", "result_fields") if key in override}
+        if added:
+            action.update(added)
+            try:
+                validate_result_settings(action)
+            except ValueError as err:
+                for key in added:
+                    action.pop(key, None)
+                warnings.append(
+                    f"Tool '{tool_type}' action '{name}': {err}; result settings dropped"
+                )
         for param_type in _ACTION_PARAM_TYPES:
             override_props = override.get(param_type)
             if not isinstance(override_props, dict):
