@@ -165,23 +165,30 @@ class TestStreamResourcePost:
         # The client's mistake, not a server fault: nothing on the ERROR channel.
         assert not caplog.records
 
-    def test_general_exception_returns_400_stream(
-        self, stream_client, mock_stream_processor
+    def test_general_exception_before_first_byte_returns_500_with_error_id(
+        self, stream_client, mock_stream_processor, caplog
     ):
+        # An unhandled server fault during setup (before any SSE byte) is a
+        # 5xx with a traceable error id — never the old 400 "Unknown error".
         mock_stream_processor.build_agent.side_effect = RuntimeError("crash")
         with patch(
             "docsgpt.api.answer.routes.stream.StreamResource.validate_request",
             return_value=None,
-        ):
+        ), caplog.at_level("ERROR", logger="docsgpt.api.answer.routes.stream"):
             resp = stream_client.post(
                 "/stream",
                 data=json.dumps({"question": "test"}),
                 content_type="application/json",
             )
-            assert resp.status_code == 400
+            assert resp.status_code == 500
             assert "text/event-stream" in resp.content_type
             data = resp.get_data(as_text=True)
-            assert "Unknown error occurred" in data
+            event = json.loads(data.split("data: ", 1)[1].strip())
+            assert event["type"] == "error"
+            assert event["code"] == "server_error"
+            assert event["error_id"] == resp.headers["X-Error-Id"]
+            assert event["error_id"] in caplog.text
+            assert "RuntimeError" in caplog.text
 
     def test_index_in_data_requires_conversation_id(
         self, stream_client, mock_stream_processor

@@ -1,9 +1,12 @@
 import logging
+import threading
 import traceback
-from typing import Any, List, Optional
+import uuid
+from typing import Any, Dict, Generator, List, Optional
 
 from flask import jsonify, make_response, request, Response
 from flask_restx import fields, Resource
+from werkzeug.exceptions import HTTPException
 
 from docsgpt.agents.context_overflow import ContextOverflowError
 from docsgpt.api import api
@@ -26,7 +29,8 @@ from docsgpt.api.answer.services.stream_processor import (
     UnfinishedWorkflowError,
     flush_trace_after_request,
 )
-from docsgpt.error import bounded_error_text
+from docsgpt.error import bounded_error_text, user_facing_error
+from docsgpt.streaming.event_replay import sse_json
 from docsgpt.storage.db.repositories.conversations import ConversationsRepository
 from docsgpt.storage.db.repositories.person_requests import PersonRequestsRepository
 from docsgpt.storage.db.session import db_readonly
@@ -38,10 +42,108 @@ logger = logging.getLogger(__name__)
 REQUEST_OPEN_CODE = "request_open"
 #: The code of an edit or retry refused because its open requests could not be checked; it may be sent again.
 REQUEST_CHECK_FAILED_CODE = "request_check_failed"
+#: Machine-readable code for an unhandled server fault before the first SSE byte.
+PRE_FIRST_BYTE_SERVER_CODE = "server_error"
 
 
 class OpenRequestCheckError(Exception):
     """The open requests an edit would delete could not be looked up, so the edit may not go ahead."""
+
+
+def pre_first_byte_server_error_response(
+    error: BaseException, *, request_id: Optional[str] = None
+) -> Response:
+    """Build the 5xx response for an unhandled fault before the stream's first byte.
+
+    While the route is still setting the request up, the HTTP status is still
+    ours to choose. Request-parsing failures and every known refusal have their
+    own handlers (4xx/409/403/503); anything reaching this helper is an
+    unexpected server fault. The old generic handler answered it with HTTP 400
+    and a bare "Unknown error occurred", which made clients and operators read
+    a server bug as a bad request parameter.
+
+    The body is one terminal SSE ``error`` frame with a curated message (never
+    the raw exception, which can echo request payloads) and a fresh
+    ``error_id``. The same id goes on the ``X-Error-Id`` header and the ERROR
+    log with the full traceback, so a support report ties the client-visible
+    failure to the exact server record; ``request_id`` links the trace/WAL row
+    when the processor already minted one.
+
+    Args:
+        error: The unhandled exception.
+        request_id: The turn's request id once the processor minted one.
+
+    Returns:
+        A 500 ``text/event-stream`` response carrying one error frame.
+    """
+    error_id = uuid.uuid4().hex
+    logger.exception(
+        "/stream unhandled server error before the first SSE byte: "
+        "error_id=%s request_id=%s error=%s",
+        error_id,
+        request_id or "-",
+        bounded_error_text(error),
+        extra={"error_id": error_id, "request_id": request_id, "error": str(error)},
+    )
+    public = user_facing_error(error, surface="chat")
+    payload: Dict[str, Any] = {
+        "type": "error",
+        "error": public.message,
+        "code": public.code or PRE_FIRST_BYTE_SERVER_CODE,
+        "error_id": error_id,
+    }
+    if request_id:
+        payload["request_id"] = request_id
+    return Response(
+        f"data: {sse_json(payload)}\n\n",
+        status=500,
+        mimetype="text/event-stream",
+        headers={"X-Error-Id": error_id, "Cache-Control": "no-cache"},
+    )
+
+
+def terminate_stream_on_error(
+    stream: Generator[str, None, None],
+) -> Generator[str, None, None]:
+    """Guarantee one terminal SSE error frame if a stream fails after its status is committed.
+
+    The route's 200 + ``text/event-stream`` status and headers are sent before
+    the generator is iterated, so an exception escaping the inner stream (or the
+    keepalive pump) can no longer change the HTTP status. Without this wrapper
+    such an escape would abort the WSGI iterator and leave the client with a
+    truncated connection and no terminal event. The normal ``complete_stream``
+    failure path already emits its own curated ``error`` frame and returns, so
+    this only catches what escapes that handling; it never emits a second error
+    for a handled turn.
+
+    ``GeneratorExit`` (the server/client closing the iterator on disconnect)
+    is re-raised without emitting anything: yielding during close is illegal and
+    the abort/save cleanup inside ``complete_stream`` owns that path.
+
+    Args:
+        stream: The framed SSE generator (typically the keepalive-wrapped
+            ``complete_stream``).
+
+    Yields:
+        The upstream frames, followed by one terminal ``error`` frame when the
+        stream raises.
+    """
+    try:
+        yield from stream
+    except GeneratorExit:
+        raise
+    except Exception as error:
+        logger.exception(
+            "/stream: unhandled exception escaped the stream after the first byte; "
+            "emitting a terminal error frame"
+        )
+        public = user_facing_error(error, surface="chat")
+        payload: Dict[str, Any] = {
+            "type": "error",
+            "error": public.message,
+            "code": public.code or PRE_FIRST_BYTE_SERVER_CODE,
+        }
+        yield f"data: {sse_json(payload)}\n\n"
 
 
 def is_message_position(index: Any) -> bool:
@@ -176,20 +278,27 @@ class StreamResource(Resource, BaseAnswerResource):
     @api.expect(stream_model)
     @api.doc(description="Stream a response based on the question and retriever")
     def post(self):
-        data = request.get_json()
-        if error := self.validate_request(data, "index" in data):
-            return error
-        # An edit or retry deletes the messages from ``index`` on: a value that is no position (``true``
-        # would truncate after message 0) is refused before anything reads or writes the chat.
-        if data.get("index") is not None and not is_message_position(data["index"]):
-            return make_response(
-                jsonify({"success": False, "message": "index must be a non-negative integer"}), 400
-            )
-        decoded_token = getattr(request, "decoded_token", None)
-        processor = StreamProcessor(data, decoded_token, trace_source="stream")
-        flush_trace_after_request(processor)
-
+        # The processor is created inside the guarded region so a failure while
+        # constructing it is also classified by phase (5xx before any byte).
+        processor: Optional[StreamProcessor] = None
+        # Set by the keepalive wrapper when the WSGI consumer goes away before
+        # the stream ends; the emit loop polls the agent's event and runs the
+        # abort/save cleanup instead of draining into a dead socket.
+        client_gone = threading.Event()
         try:
+            data = request.get_json()
+            if error := self.validate_request(data, "index" in data):
+                return error
+            # An edit or retry deletes the messages from ``index`` on: a value that is no position (``true``
+            # would truncate after message 0) is refused before anything reads or writes the chat.
+            if data.get("index") is not None and not is_message_position(data["index"]):
+                return make_response(
+                    jsonify({"success": False, "message": "index must be a non-negative integer"}), 400
+                )
+            decoded_token = getattr(request, "decoded_token", None)
+            processor = StreamProcessor(data, decoded_token, trace_source="stream")
+            flush_trace_after_request(processor)
+
             # ---- Continuation mode ----
             if data.get("tool_actions"):
                 (
@@ -208,35 +317,40 @@ class StreamResource(Resource, BaseAnswerResource):
                         status=401,
                         mimetype="text/event-stream",
                     )
+                if agent is not None:
+                    agent.client_disconnected = client_gone
                 if error := self.check_usage_on_resume(
                     processor, data["conversation_id"]
                 ):
                     return error
                 return Response(
-                    with_sse_keepalive(
-                        self.complete_stream(
-                            question="",
-                            agent=agent,
-                            conversation_id=processor.conversation_id,
-                            user_api_key=processor.agent_config.get("user_api_key"),
-                            decoded_token=processor.decoded_token,
-                            agent_id=processor.agent_id,
-                            model_id=processor.model_id,
-                            model_user_id=processor.model_user_id,
-                            trace=processor.handoff_trace(),
-                            passthrough=processor.passthrough,
-                            _continuation={
-                                "messages": messages,
-                                "tools_dict": tools_dict,
-                                "pending_tool_calls": pending_tool_calls,
-                                "tool_actions": tool_actions,
-                                "reserved_message_id": processor.reserved_message_id,
-                                "request_id": processor.request_id,
-                                "reasoning_content": reasoning_content,
-                                "prior_tool_calls": processor.prior_tool_calls,
-                                "prior_turn": processor.prior_turn,
-                            },
-                        ),
+                    terminate_stream_on_error(
+                        with_sse_keepalive(
+                            self.complete_stream(
+                                question="",
+                                agent=agent,
+                                conversation_id=processor.conversation_id,
+                                user_api_key=processor.agent_config.get("user_api_key"),
+                                decoded_token=processor.decoded_token,
+                                agent_id=processor.agent_id,
+                                model_id=processor.model_id,
+                                model_user_id=processor.model_user_id,
+                                trace=processor.handoff_trace(),
+                                passthrough=processor.passthrough,
+                                _continuation={
+                                    "messages": messages,
+                                    "tools_dict": tools_dict,
+                                    "pending_tool_calls": pending_tool_calls,
+                                    "tool_actions": tool_actions,
+                                    "reserved_message_id": processor.reserved_message_id,
+                                    "request_id": processor.request_id,
+                                    "reasoning_content": reasoning_content,
+                                    "prior_tool_calls": processor.prior_tool_calls,
+                                    "prior_turn": processor.prior_turn,
+                                },
+                            ),
+                            on_disconnect=client_gone.set,
+                        )
                     ),
                     mimetype="text/event-stream",
                 )
@@ -252,6 +366,8 @@ class StreamResource(Resource, BaseAnswerResource):
                     status=401,
                     mimetype="text/event-stream",
                 )
+            if agent is not None:
+                agent.client_disconnected = client_gone
             try:
                 open_requests = open_requests_an_edit_deletes(
                     processor.conversation_id, processor.decoded_token.get("sub"), data.get("index")
@@ -289,30 +405,48 @@ class StreamResource(Resource, BaseAnswerResource):
                 persist_flag=data.get("persist"),
             )
             return Response(
-                with_sse_keepalive(
-                    self.complete_stream(
-                        question=data["question"],
-                        agent=agent,
-                        conversation_id=processor.conversation_id,
-                        user_api_key=processor.agent_config.get("user_api_key"),
-                        decoded_token=processor.decoded_token,
-                        isNoneDoc=data.get("isNoneDoc"),
-                        index=data.get("index"),
-                        should_persist=should_persist,
-                        visibility=visibility,
-                        attachment_ids=data.get("attachments", []),
-                        agent_id=processor.agent_id,
-                        is_shared_usage=processor.is_shared_usage,
-                        shared_token=processor.shared_token,
-                        model_id=processor.model_id,
-                        model_user_id=processor.model_user_id,
-                        request_id=processor.request_id,
-                        trace=processor.handoff_trace(),
-                        passthrough=processor.passthrough,
-                        workspace_team_id=processor.workspace_team_id,
-                    ),
+                terminate_stream_on_error(
+                    with_sse_keepalive(
+                        self.complete_stream(
+                            question=data["question"],
+                            agent=agent,
+                            conversation_id=processor.conversation_id,
+                            user_api_key=processor.agent_config.get("user_api_key"),
+                            decoded_token=processor.decoded_token,
+                            isNoneDoc=data.get("isNoneDoc"),
+                            index=data.get("index"),
+                            should_persist=should_persist,
+                            visibility=visibility,
+                            attachment_ids=data.get("attachments", []),
+                            agent_id=processor.agent_id,
+                            is_shared_usage=processor.is_shared_usage,
+                            shared_token=processor.shared_token,
+                            model_id=processor.model_id,
+                            model_user_id=processor.model_user_id,
+                            request_id=processor.request_id,
+                            trace=processor.handoff_trace(),
+                            passthrough=processor.passthrough,
+                            workspace_team_id=processor.workspace_team_id,
+                        ),
+                        on_disconnect=client_gone.set,
+                    )
                 ),
                 mimetype="text/event-stream",
+            )
+        except HTTPException as http_error:
+            # Request parsing / framework client errors (malformed JSON, wrong
+            # content type): the request itself is wrong, so keep the HTTP status
+            # the framework assigned (400/415/...) instead of turning it into a
+            # server fault or the old generic 400 "Unknown error".
+            logger.info("/stream rejected a request the framework could not parse: %s", http_error)
+            return make_response(
+                jsonify(
+                    {
+                        "success": False,
+                        "message": http_error.description or http_error.name,
+                    }
+                ),
+                http_error.code or 400,
             )
         except UsageRefused as refused:
             # A limit used up, found before setup reached a model.
@@ -405,12 +539,13 @@ class StreamResource(Resource, BaseAnswerResource):
                 mimetype="text/event-stream",
             )
         except Exception as e:
-            logger.error(
-                f"/stream - error: {str(e)} - traceback: {traceback.format_exc()}",
-                extra={"error": str(e), "traceback": traceback.format_exc()},
-            )
-            return Response(
-                self.error_stream_generate("Unknown error occurred"),
-                status=400,
-                mimetype="text/event-stream",
+            # Every handler above is a known, classified refusal. What remains is
+            # an unhandled server fault in the route's setup phase — before the
+            # Response (and its first SSE byte) is returned — so it is a 5xx with
+            # a traceable id, not the 400 the old generic bucket returned.
+            # Exceptions raised inside the streaming generator after the first
+            # event are handled by ``complete_stream``'s own terminal-error
+            # path; the HTTP status is already 200 by then and cannot change.
+            return pre_first_byte_server_error_response(
+                e, request_id=getattr(processor, "request_id", None)
             )
