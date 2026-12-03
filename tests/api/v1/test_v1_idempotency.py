@@ -6,11 +6,17 @@ re-run the agent → a duplicate answer row + double token billing. The fix
 honors a client-supplied ``Idempotency-Key`` header: a retry returns the
 *stored first response* instead of re-running.
 
+The claim carries a per-request ownership identity (fencing token); claim,
+renew, complete and release are all owner-conditional, so a request whose
+lease expired and was taken over cannot clobber the new holder's row with a
+late completion/release (see ``test_v1_idempotency_lease_fencing.py`` for the
+controlled-clock interleaving acceptance test).
+
 These tests pin both layers against an ephemeral Postgres (``pg_engine``):
 
 - the ``docsgpt.api.v1.idempotency`` helper contract directly
-  (completed → cached, fresh-pending → 409, stale-pending → re-claim,
-  non-2xx → not cached); and
+  (completed → cached, fresh-pending → 409, expired-lease → re-claim with a
+  new owner, non-2xx → not cached); and
 - the real ``/v1/chat/completions`` route end-to-end: the same key twice
   returns the cached body and does NOT re-run the agent or append a second
   conversation row; no key / different keys run independently; a 5xx first
@@ -94,12 +100,13 @@ def _wire_idem_db(engine, monkeypatch) -> None:
     monkeypatch.setattr(v1_idem, "db_readonly", _readonly)
 
 
-def _backdate_pending(engine, key: str, secs_ago: int) -> None:
+def _expire_lease(engine, key: str, secs_ago: int = 10) -> None:
+    """Expire only the lease columns (the new-claim takeover condition)."""
     with engine.begin() as conn:
         conn.execute(
             text(
                 "UPDATE task_dedup "
-                "SET created_at = clock_timestamp() - make_interval(secs => :s) "
+                "SET lease_expires_at = clock_timestamp() - make_interval(secs => :s) "
                 "WHERE idempotency_key = :k"
             ),
             {"s": secs_ago, "k": key},
@@ -127,20 +134,32 @@ class TestIdempotencyHelperContract:
         key = f"agent:{uuid.uuid4().hex}"
 
         with app.app_context():
-            claimed, replay = claim_or_replay(key)
-            assert claimed is True
+            lease, replay = claim_or_replay(key)
+            assert lease is not None
             assert replay is None
+            # Every claim carries a unique ownership/fencing identity.
+            assert isinstance(lease.owner_id, str) and lease.owner_id
 
             # Finalize a 200 with a body, then a retry replays it byte-for-byte
             # without re-claiming.
             body = {"id": "chatcmpl-1", "choices": [{"x": 1}]}
-            finalize(key, _make_response(app, body, 200))
+            assert finalize(lease, _make_response(app, body, 200)) is True
 
-            claimed2, replay2 = claim_or_replay(key)
-            assert claimed2 is False
+            lease2, replay2 = claim_or_replay(key)
+            assert lease2 is None
             assert replay2 is not None
             assert replay2.status_code == 200
             assert replay2.get_json() == body
+
+        # The committed row is terminal and its lease identity cleared.
+        with pg_engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT status, lease_owner_id, result_json FROM task_dedup "
+                     "WHERE idempotency_key = :k"),
+                {"k": key},
+            ).fetchone()
+        assert row[0] == "completed"
+        assert row[1] is None
 
     def test_fresh_pending_returns_409(self, pg_engine, monkeypatch):
         app = Flask(__name__)
@@ -148,32 +167,63 @@ class TestIdempotencyHelperContract:
         key = f"agent:{uuid.uuid4().hex}"
 
         with app.app_context():
-            claimed, _ = claim_or_replay(key)
-            assert claimed is True  # first request in flight, never finalized
+            lease, _ = claim_or_replay(key)
+            assert lease is not None  # first request in flight, never finalized
 
-            # A concurrent same-key request sees a fresh pending row → 409.
-            claimed2, replay2 = claim_or_replay(key)
-            assert claimed2 is False
+            # A concurrent same-key request sees a fresh live lease → 409.
+            lease2, replay2 = claim_or_replay(key)
+            assert lease2 is None
             assert replay2 is not None
             assert replay2.status_code == 409
             assert replay2.get_json()["error"]["type"] == "idempotency_conflict"
 
-    def test_stale_pending_is_reclaimed(self, pg_engine, monkeypatch):
+    def test_expired_lease_is_taken_over_with_new_owner(self, pg_engine, monkeypatch):
         app = Flask(__name__)
         _wire_idem_db(pg_engine, monkeypatch)
         key = f"agent:{uuid.uuid4().hex}"
 
         with app.app_context():
-            claimed, _ = claim_or_replay(key)
-            assert claimed is True
-            # The original request "died" before finalize; age the claim past
-            # the safety window so a retry may re-claim instead of 409-ing
-            # forever.
-            _backdate_pending(pg_engine, key, secs_ago=STALE_PENDING_SECONDS + 5)
+            lease_a, _ = claim_or_replay(key)
+            assert lease_a is not None
+            # The original request's heartbeat stopped; age its lease past TTL.
+            _expire_lease(pg_engine, key, secs_ago=STALE_PENDING_SECONDS)
 
-            claimed2, replay2 = claim_or_replay(key)
-            assert claimed2 is True
-            assert replay2 is None
+            lease_b, replay_b = claim_or_replay(key)
+            assert lease_b is not None
+            assert replay_b is None
+            # Takeover mints a fresh ownership identity (the fencing token).
+            assert lease_b.owner_id != lease_a.owner_id
+
+            # The old holder's late renew is now rejected (owner mismatch).
+            assert v1_idem.renew(lease_a) is False
+            # The new holder's renew succeeds.
+            assert v1_idem.renew(lease_b) is True
+
+    def test_legacy_ownerless_stale_pending_is_reclaimed(self, pg_engine, monkeypatch):
+        """Rows written before lease columns existed (NULL owner/expiry) keep
+        the old created_at staleness takeover window."""
+        app = Flask(__name__)
+        _wire_idem_db(pg_engine, monkeypatch)
+        key = f"agent:{uuid.uuid4().hex}"
+
+        with app.app_context():
+            lease, _ = claim_or_replay(key)
+            assert lease is not None
+            # Simulate a pre-lease row: clear the lease identity and age it.
+            with pg_engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "UPDATE task_dedup SET lease_owner_id = NULL, "
+                        "lease_expires_at = NULL, "
+                        "created_at = clock_timestamp() - make_interval(secs => :s) "
+                        "WHERE idempotency_key = :k"
+                    ),
+                    {"s": STALE_PENDING_SECONDS + 5, "k": key},
+                )
+
+            reclaimed, replay = claim_or_replay(key)
+            assert reclaimed is not None
+            assert replay is None
 
     def test_non_2xx_response_is_not_cached(self, pg_engine, monkeypatch):
         app = Flask(__name__)
@@ -181,10 +231,12 @@ class TestIdempotencyHelperContract:
         key = f"agent:{uuid.uuid4().hex}"
 
         with app.app_context():
-            claimed, _ = claim_or_replay(key)
-            assert claimed is True
-            # A 5xx must release the claim (not cache the error).
-            finalize(key, _make_response(app, {"error": {"message": "boom"}}, 500))
+            lease, _ = claim_or_replay(key)
+            assert lease is not None
+            # A 5xx must owner-scoped release the claim (not cache the error).
+            assert finalize(
+                lease, _make_response(app, {"error": {"message": "boom"}}, 500)
+            ) is True
 
         with pg_engine.connect() as conn:
             row = conn.execute(
@@ -198,14 +250,49 @@ class TestIdempotencyHelperContract:
         _wire_idem_db(pg_engine, monkeypatch)
         key = f"agent:{uuid.uuid4().hex}"
         with app.app_context():
-            claim_or_replay(key)
-            release(key)
+            lease, _ = claim_or_replay(key)
+            assert release(lease) is True
         with pg_engine.connect() as conn:
             row = conn.execute(
                 text("SELECT * FROM task_dedup WHERE idempotency_key = :k"),
                 {"k": key},
             ).fetchone()
         assert row is None
+
+    def test_stale_holder_release_and_finalize_are_fenced(self, pg_engine, monkeypatch):
+        """The core race: after takeover, the old owner's late ops are no-ops."""
+        app = Flask(__name__)
+        _wire_idem_db(pg_engine, monkeypatch)
+        key = f"agent:{uuid.uuid4().hex}"
+
+        with app.app_context():
+            lease_a, _ = claim_or_replay(key)
+            _expire_lease(pg_engine, key)
+            lease_b, _ = claim_or_replay(key)
+            assert lease_b is not None and lease_b.owner_id != lease_a.owner_id
+
+            # A's late error-path release must not delete B's placeholder.
+            assert release(lease_a) is False
+            # A's late successful completion must not overwrite B's row.
+            stale_body = {"choices": [{"message": {"content": "A-stale"}}]}
+            assert finalize(
+                lease_a, _make_response(app, stale_body, 200)
+            ) is False
+
+            # B (current holder) commits its own result.
+            winner_body = {"choices": [{"message": {"content": "B-winner"}}]}
+            assert finalize(
+                lease_b, _make_response(app, winner_body, 200)
+            ) is True
+
+            # A's release after B completed is also a no-op.
+            assert release(lease_a) is False
+
+            # A retry replays the NEW holder's result, never A's stale one.
+            lease_c, replay_c = claim_or_replay(key)
+            assert lease_c is None
+            assert replay_c is not None
+            assert replay_c.get_json() == winner_body
 
 
 # ---------------------------------------------------------------------------

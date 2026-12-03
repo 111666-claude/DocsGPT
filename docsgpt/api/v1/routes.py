@@ -466,6 +466,10 @@ def chat_completions():
     # only resolve a key for non-streaming requests. No header → byte-for-byte
     # today's behavior.
     idem_key: Optional[str] = None
+    # The owner-fenced claim handle for this request; set inside ``_serve``
+    # once ``claim_or_replay`` wins. The error handlers release through it so
+    # a stale/late release is conditional on this request's ownership identity.
+    idem_lease: Optional[v1_idempotency.Claim] = None
     if not is_stream:
         raw_key, key_error = v1_idempotency.read_idempotency_key()
         if key_error is not None:
@@ -572,6 +576,9 @@ def chat_completions():
 
     def _serve(processor: StreamProcessor, keepalive: bool = True) -> Response:
         """Run the request once its files are attachment rows."""
+        # The idempotency lease handle lives in the enclosing request scope so
+        # the outer error handlers can release it with this request's owner id.
+        nonlocal idem_lease
         # Set when this request took the resume claim, so a refusal can release it.
         claimed_conversation_id = None
         helper = _V1AnswerHelper()
@@ -726,39 +733,58 @@ def chat_completions():
         # ---- Non-streaming: claim-before-process, then finalize/release ----
         # Claim happens here (after auth + agent resolution + continuation
         # build, immediately before running the agent) so a duplicate retry
-        # short-circuits to the cached body / 409 instead of re-running.
+        # short-circuits to the cached body / 409 instead of re-running. The
+        # claim carries this request's owner identity; every later lease
+        # mutation is conditional on it, so a same-key retry that takes over
+        # after this lease lapses is immune to this request's late
+        # finalize/release.
+        heartbeat_thread = None
+        heartbeat_stop = None
         if idem_key:
-            claimed, replay = v1_idempotency.claim_or_replay(idem_key)
-            if not claimed:
+            lease, replay = v1_idempotency.claim_or_replay(idem_key)
+            if lease is None:
                 # ``completed`` cache hit, or a 409 for an in-flight same-key
                 # request — either way return without re-running the agent.
                 # The original request already has its trace; this retry's
                 # setup (pre-fetch retrieval) is not a failed run to record.
                 tracing.discard(processor.trace)
                 return replay
+            idem_lease = lease
+            # Keep the lease alive for a long agent run; the renew is
+            # owner-conditional and the thread is stopped in the finally
+            # below before the error handlers release the claim.
+            heartbeat_thread, heartbeat_stop = v1_idempotency.start_lease_heartbeat(lease)
 
-        # An exception from the agent run propagates to the ``except`` handlers
-        # below, which release the claim so a genuine retry can re-claim.
-        response = _non_stream_response(
-            helper,
-            question,
-            agent,
-            processor,
-            model_name,
-            continuation,
-            should_persist,
-            visibility,
-            strip_reasoning_leak,
-            client_session,
-            finalize_stateless_tool_pause,
-            attachment_ids=internal_data.get("attachments") or None,
-        )
+        try:
+            # An exception from the agent run propagates to the ``except``
+            # handlers below, which release the owner-scoped claim so a
+            # genuine retry can re-claim.
+            response = _non_stream_response(
+                helper,
+                question,
+                agent,
+                processor,
+                model_name,
+                continuation,
+                should_persist,
+                visibility,
+                strip_reasoning_leak,
+                client_session,
+                finalize_stateless_tool_pause,
+                attachment_ids=internal_data.get("attachments") or None,
+            )
 
-        # Cache only successful (2xx) responses; ``finalize`` releases the
-        # claim on a non-2xx so a real retry can still succeed (matches OpenAI).
-        if idem_key:
-            v1_idempotency.finalize(idem_key, response)
-        return response
+            # Cache only successful (2xx) responses; ``finalize`` releases
+            # the claim on a non-2xx so a real retry can still succeed
+            # (matches OpenAI). The commit is fenced by the lease owner: if
+            # this request lost the lease to a takeover, the write is a
+            # no-op and the current holder's result stays cached.
+            if idem_lease is not None:
+                v1_idempotency.finalize(idem_lease, response)
+            return response
+        finally:
+            if heartbeat_stop is not None:
+                v1_idempotency.stop_lease_heartbeat(heartbeat_thread, heartbeat_stop)
 
     def _error_response(error: BaseException) -> Response:
         """The response for an error raised while setting up or running the request."""
@@ -768,8 +794,8 @@ def chat_completions():
             # A limit used up, found before setup reached a model; nothing was claimed.
             return refused.response
         except ResumeInProgressError:
-            if idem_key:
-                v1_idempotency.release(idem_key)
+            if idem_lease is not None:
+                v1_idempotency.release(idem_lease)
             return make_response(
                 jsonify({
                     "error": {
@@ -783,8 +809,8 @@ def chat_completions():
         except ContinuationNotPendingError:
             # Results for calls whose pause is over (a new turn moved past it,
             # or it expired) while another pause waits: nothing ran.
-            if idem_key:
-                v1_idempotency.release(idem_key)
+            if idem_lease is not None:
+                v1_idempotency.release(idem_lease)
             return make_response(
                 jsonify({
                     "error": {
@@ -798,18 +824,18 @@ def chat_completions():
         except InvalidToolActionsError as e:
             # Actions that don't fit the calls the pause waits on: nothing ran
             # and the pause still waits.
-            if idem_key:
-                v1_idempotency.release(idem_key)
+            if idem_lease is not None:
+                v1_idempotency.release(idem_lease)
             logger.info("/v1/chat/completions tool actions refused: %s", e.message)
             return _invalid_request(e.message, e.code)
         except ContextOverflowError as e:
-            if idem_key:
-                v1_idempotency.release(idem_key)
+            if idem_lease is not None:
+                v1_idempotency.release(idem_lease)
             logger.info(f"/v1/chat/completions request does not fit the model: {e}")
             return _context_length_response(e)
         except ValueError as e:
-            if idem_key:
-                v1_idempotency.release(idem_key)
+            if idem_lease is not None:
+                v1_idempotency.release(idem_lease)
             logger.error(
                 f"/v1/chat/completions error: {e} - {traceback.format_exc()}",
                 extra={"error": str(e)},
@@ -819,8 +845,8 @@ def chat_completions():
                 400,
             )
         except Exception as e:
-            if idem_key:
-                v1_idempotency.release(idem_key)
+            if idem_lease is not None:
+                v1_idempotency.release(idem_lease)
             logger.error(
                 f"/v1/chat/completions error: {e} - {traceback.format_exc()}",
                 extra={"error": str(e)},

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Any, Optional
 
 from sqlalchemy import Connection, text
@@ -507,6 +508,229 @@ class IdempotencyRepository:
                 "status": status,
                 "result_json": _jsonb(result_json),
             },
+        )
+        return result.rowcount > 0
+
+    # --- HTTP Idempotency-Key request leases (``/v1/chat/completions``) ---
+    #
+    # The layer-1 HTTP flow used to claim with ``claim_task`` (no owner
+    # identity) and finalize/release by key alone, so a request whose lease
+    # lapsed could be taken over by a retry and then clobber the new holder's
+    # row with its late completion or delete the new placeholder on its error
+    # path. The methods below put the same owner-fenced CAS protocol the
+    # Celery wrapper uses at the HTTP entry: every mutation is conditional on
+    # the request's ``lease_owner_id``, and all time predicates take an
+    # explicit ``now`` so tests can interleave two requests with a controllable
+    # clock instead of waiting real TTLs.
+
+    def claim_request_lease(
+        self,
+        *,
+        key: str,
+        task_name: str,
+        task_id: str,
+        owner_id: str,
+        ttl_seconds: int,
+        now: datetime,
+        legacy_stale_seconds: int = 300,
+    ) -> Optional[dict]:
+        """Claim ``key`` for this HTTP request, or atomically take over an expired lease.
+
+        This is the owner-fenced counterpart of :meth:`claim_task` for the
+        ``Idempotency-Key`` flow. The insert sets ``lease_owner_id`` /
+        ``lease_expires_at`` to this caller's identity and TTL. On conflict
+        the row is replaced (same owner re-claim aside) only when one of:
+
+        - the prior row is ``status='failed'`` (an explicit retry intent);
+        - a ``completed`` cache row is past the 24 h dedup TTL;
+        - a ``pending`` row's lease has expired (or its lease columns are
+          NULL — a pre-lease HTTP claim — and its ``created_at`` is past
+          ``legacy_stale_seconds``, the old stale window);
+        - the row is already owned by this same ``owner_id`` (idempotent
+          re-claim).
+
+        A within-TTL ``completed`` row and a ``pending`` row with a live
+        lease are never touched; the statement returns no row and the caller
+        reads the blocker to replay or 409.
+
+        Args:
+            key: The tenant-scoped idempotency key.
+            task_name: Distinct ``task_dedup.task_name`` for the route.
+            task_id: This request's predetermined id (stamped on the row).
+            owner_id: This request's unique ownership/fencing identity.
+            ttl_seconds: Lease lifetime from ``now``.
+            now: The clock instant all expiry comparisons use.
+            legacy_stale_seconds: Age window for ownerless legacy pending rows.
+
+        Returns:
+            The claimed row dict (with the new owner) when this caller now
+            holds the lease, else ``None`` when a live row blocks the claim.
+        """
+        result = self._conn.execute(
+            text(
+                """
+                INSERT INTO task_dedup (
+                    idempotency_key, task_name, task_id, result_json, status,
+                    attempt_count, created_at, lease_owner_id, lease_expires_at
+                ) VALUES (
+                    :key, :task_name, :task_id, NULL, 'pending',
+                    1, :now, :owner,
+                    :now + make_interval(secs => :ttl)
+                )
+                ON CONFLICT (idempotency_key) DO UPDATE
+                   SET task_name        = EXCLUDED.task_name,
+                       task_id          = EXCLUDED.task_id,
+                       result_json      = NULL,
+                       status           = 'pending',
+                       attempt_count    = task_dedup.attempt_count + 1,
+                       created_at       = EXCLUDED.created_at,
+                       lease_owner_id   = EXCLUDED.lease_owner_id,
+                       lease_expires_at = EXCLUDED.lease_expires_at
+                   WHERE task_dedup.status = 'failed'
+                      OR (task_dedup.status = 'completed'
+                          AND task_dedup.created_at
+                              <= :now - CAST(:dedup_ttl AS interval))
+                      OR (task_dedup.status = 'pending'
+                          AND (
+                              task_dedup.lease_owner_id = :owner
+                              OR (task_dedup.lease_expires_at IS NOT NULL
+                                  AND task_dedup.lease_expires_at <= :now)
+                              OR (task_dedup.lease_expires_at IS NULL
+                                  AND task_dedup.created_at
+                                      <= :now - make_interval(
+                                          secs => :legacy_stale))
+                          ))
+                RETURNING idempotency_key, status,
+                          lease_owner_id, lease_expires_at
+                """
+            ),
+            {
+                "key": key,
+                "task_name": task_name,
+                "task_id": task_id,
+                "owner": owner_id,
+                "now": now,
+                "ttl": int(ttl_seconds),
+                "legacy_stale": int(legacy_stale_seconds),
+                "dedup_ttl": DEDUP_TTL_INTERVAL,
+            },
+        )
+        row = result.fetchone()
+        return row_to_dict(row) if row is not None else None
+
+    def renew_request_lease(
+        self,
+        *,
+        key: str,
+        owner_id: str,
+        ttl_seconds: int,
+        now: datetime,
+    ) -> bool:
+        """Extend the lease if this caller still owns it (heartbeat/续占).
+
+        Conditional on ``lease_owner_id = :owner`` and ``status='pending'``,
+        so a renewal from a request whose lease was taken over is a no-op.
+
+        Args:
+            key: The idempotency key.
+            owner_id: The renewing request's ownership identity.
+            ttl_seconds: New lease lifetime from ``now``.
+            now: The clock instant the new expiry is computed from.
+
+        Returns:
+            ``True`` when the lease was bumped (still owned); ``False`` when
+            ownership was lost or the row is terminal/gone.
+        """
+        result = self._conn.execute(
+            text(
+                """
+                UPDATE task_dedup
+                SET lease_expires_at =
+                        :now + make_interval(secs => :ttl)
+                WHERE idempotency_key = :key
+                  AND lease_owner_id = :owner
+                  AND status = 'pending'
+                """
+            ),
+            {
+                "key": key,
+                "owner": owner_id,
+                "ttl": int(ttl_seconds),
+                "now": now,
+            },
+        )
+        return result.rowcount > 0
+
+    def complete_request_lease(
+        self,
+        *,
+        key: str,
+        owner_id: str,
+        result_json: Optional[dict],
+    ) -> bool:
+        """Commit the cached response, but only for the current lease holder.
+
+        The owner predicate is the fencing guarantee: a stale request whose
+        lease was taken over (or whose row was already finalised) updates
+        zero rows and cannot overwrite the new holder's result. The lease
+        columns are cleared on success, matching :meth:`finalize_task`.
+
+        Args:
+            key: The idempotency key.
+            owner_id: The completing request's ownership identity.
+            result_json: The cached ``{"status_code", "body"}`` payload.
+
+        Returns:
+            ``True`` when this caller's result was committed; ``False`` when
+            it is not the current holder and its late completion is ignored.
+        """
+        result = self._conn.execute(
+            text(
+                """
+                UPDATE task_dedup
+                SET status           = 'completed',
+                    result_json      = CAST(:result_json AS jsonb),
+                    lease_owner_id   = NULL,
+                    lease_expires_at = NULL
+                WHERE idempotency_key = :key
+                  AND lease_owner_id = :owner
+                  AND status = 'pending'
+                """
+            ),
+            {
+                "key": key,
+                "owner": owner_id,
+                "result_json": _jsonb(result_json),
+            },
+        )
+        return result.rowcount > 0
+
+    def release_request_lease(self, *, key: str, owner_id: str) -> bool:
+        """Delete this holder's pending row on the error path, owner-scoped.
+
+        A stale holder's late release matches zero rows, so it can no longer
+        delete the new holder's placeholder (the bug this fix closes). The
+        delete preserves the historical HTTP contract that a failed attempt
+        leaves no row, so a genuine retry re-claims cleanly.
+
+        Args:
+            key: The idempotency key.
+            owner_id: The releasing request's ownership identity.
+
+        Returns:
+            ``True`` when this caller's pending row was deleted; ``False``
+            when the row belongs to another holder, is terminal, or is gone.
+        """
+        result = self._conn.execute(
+            text(
+                """
+                DELETE FROM task_dedup
+                WHERE idempotency_key = :key
+                  AND lease_owner_id = :owner
+                  AND status = 'pending'
+                """
+            ),
+            {"key": key, "owner": owner_id},
         )
         return result.rowcount > 0
 

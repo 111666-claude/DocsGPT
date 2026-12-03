@@ -14,15 +14,30 @@ and the actual regression); streaming replay is intentionally unsupported.
 
 Storage reuses the existing ``task_dedup`` table via
 :class:`~docsgpt.storage.db.repositories.idempotency.IdempotencyRepository`
-— no new table or migration. The contract maps onto its claim/finalize
-semantics:
+— no new table or migration.
 
-- **No record** → ``claim_task`` inserts a ``pending`` row (we run + finalize).
-- **``completed`` within 24h TTL** → return the cached body + status code.
-- **Fresh ``pending``** (in-flight) → HTTP 409 idempotency conflict.
-- **Stale ``pending``** (older than :data:`STALE_PENDING_SECONDS` — the
-  original request likely died) → release and re-claim.
-- **``failed`` / past-TTL** → ``claim_task`` re-claims automatically.
+Ownership-fenced lease protocol
+-------------------------------
+
+Every claim mints a per-request ``owner_id`` (a fencing identity) and stores
+it on the row together with a short ``lease_expires_at``. All four lifecycle
+operations are conditional on that identity:
+
+- **claim** (:func:`claim_or_replay` → :meth:`Claim`): atomic insert, or
+  take over a pending row whose lease has expired (or an ownerless legacy
+  row past the stale window). A live lease yields a 409; a within-TTL
+  ``completed`` row yields the cached response.
+- **renew** (:func:`renew` + the heartbeat thread): bumps the expiry only
+  while ``lease_owner_id`` still matches.
+- **complete** (:func:`finalize`): the terminal write is
+  ``WHERE key = ? AND lease_owner_id = this owner AND status = 'pending'``;
+  a stale holder's late completion updates zero rows and cannot overwrite the
+  new holder's result.
+- **release** (:func:`release`): the error-path delete is owner-scoped too,
+  so a stale holder's late release cannot delete the new holder's placeholder.
+
+The clock goes through :func:`_now` so tests can drive the takeover
+interleaving with a controllable clock instead of waiting real TTLs.
 
 Only successful (2xx) responses are cached; a 4xx/5xx releases the claim so a
 genuine retry can still succeed (matches OpenAI).
@@ -31,11 +46,13 @@ genuine retry can still succeed (matches OpenAI).
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
 from flask import jsonify, make_response, request, Response
-from sqlalchemy import text as sql_text
 
 from docsgpt.storage.db.repositories.idempotency import IdempotencyRepository
 from docsgpt.storage.db.session import db_readonly, db_session
@@ -48,13 +65,50 @@ TASK_NAME = "v1_chat_completion"
 
 _IDEMPOTENCY_KEY_MAX_LEN = 256
 
-# A ``pending`` claim older than this is treated as a dead in-flight request
-# (the process crashed before finalize), so a genuine retry may re-claim it
-# rather than waiting out the full 24h TTL or getting a permanent 409. Kept
-# short enough to unblock retries quickly, long enough that a normal
-# non-streaming completion (which finalizes on the same request) never trips
-# it while still running.
+# Lease lifetime for one HTTP request's claim. The route runs the agent
+# synchronously and a daemon heartbeat renews the lease every
+# :data:`LEASE_HEARTBEAT_INTERVAL`, so a healthy long run never loses its
+# lease. A lease that lapses means the holder process is gone or stalled
+# (its heartbeat stopped), so a same-key retry may atomically take over.
+LEASE_TTL_SECONDS = 60
+LEASE_HEARTBEAT_INTERVAL = 20
+
+# Pending claims written by the pre-lease HTTP flow carry NULL lease columns
+# and were considered stale after this many seconds of ``created_at`` age.
+# The takeover predicate keeps that window for mixed-version rows. Kept as
+# the historical name so existing callers/tests importing the constant keep
+# working.
 STALE_PENDING_SECONDS = 300
+
+
+@dataclass(frozen=True)
+class Claim:
+    """The ownership identity of one claimed ``Idempotency-Key`` request.
+
+    Args:
+        key: The tenant-scoped idempotency key.
+        owner_id: This request's unique fencing identity, stored in
+            ``task_dedup.lease_owner_id`` and required by every later
+            conditional mutation (renew/complete/release).
+        task_id: The request id stamped on the row at claim time.
+        ttl_seconds: The lease lifetime used for renewals.
+    """
+
+    key: str
+    owner_id: str
+    task_id: str
+    ttl_seconds: int = LEASE_TTL_SECONDS
+
+
+def _now() -> datetime:
+    """Return the current time as a timezone-aware UTC datetime.
+
+    Indirected through a module function on purpose: tests install a
+    controllable clock with ``monkeypatch.setattr(v1_idempotency, "_now",
+    fake_clock.now)`` and every lease predicate (claim/renew) uses the value
+    the repository binds instead of the database's ``now()``.
+    """
+    return datetime.now(timezone.utc)
 
 
 def read_idempotency_key() -> Tuple[Optional[str], Optional[Response]]:
@@ -73,10 +127,7 @@ def read_idempotency_key() -> Tuple[Optional[str], Optional[Response]]:
             jsonify(
                 {
                     "error": {
-                        "message": (
-                            f"Idempotency-Key exceeds maximum length of "
-                            f"{_IDEMPOTENCY_KEY_MAX_LEN} characters"
-                        ),
+                        "message": (f"Idempotency-Key exceeds maximum length of {_IDEMPOTENCY_KEY_MAX_LEN} characters"),
                         "type": "invalid_request",
                     }
                 }
@@ -99,107 +150,122 @@ def scoped_key(idempotency_key: Optional[str], agent_id: Optional[str]) -> Optio
     return f"{agent_id}:{idempotency_key}"
 
 
-def _release_stale_pending(key: str) -> None:
-    """Delete a stale ``pending`` claim so the caller can re-claim it.
+def claim_or_replay(key: str) -> Tuple[Optional[Claim], Optional[Response]]:
+    """Claim ``key`` for this request under a fresh ownership identity, or return the prior outcome.
 
-    Scoped to ``status = 'pending'`` and the staleness window so we never
-    clobber a live in-flight claim or a ``completed`` cache row.
-    """
-    try:
-        with db_session() as conn:
-            conn.execute(
-                sql_text(
-                    "DELETE FROM task_dedup "
-                    "WHERE idempotency_key = :k "
-                    "AND status = 'pending' "
-                    "AND created_at <= now() - make_interval(secs => :secs)"
-                ),
-                {"k": key, "secs": STALE_PENDING_SECONDS},
-            )
-    except Exception:
-        logger.exception("Failed to release stale v1 idempotency claim for key=%s", key)
+    Claim-before-process with an owner-fenced lease. The outcomes:
 
-
-def claim_or_replay(key: str) -> Tuple[bool, Optional[Response]]:
-    """Claim ``key`` for this request, or return the prior outcome.
-
-    Claim-before-process: atomically insert a ``pending`` row. The three
-    outcomes map onto the existing ``task_dedup`` contract:
-
-    - **claimed** → ``(True, None)``: this caller runs the agent and must call
-      :func:`finalize` (success) or :func:`release` (error) afterwards.
-    - **``completed`` within TTL** → ``(False, <cached response>)``: replay the
-      stored body + status code without re-running.
-    - **fresh ``pending``** → ``(False, <409 response>)``: a same-key request is
-      already in progress.
-
-    A ``pending`` row older than :data:`STALE_PENDING_SECONDS` is released and
-    re-claimed (the original request likely died). ``failed`` / past-TTL rows
-    are re-claimed by ``claim_task`` itself.
+    - **claimed** → ``(Claim, None)``: this caller owns the run and must pass
+      the returned :class:`Claim` to :func:`finalize` (success/non-2xx) or
+      :func:`release` (error) afterwards, and may start a heartbeat with
+      :func:`start_lease_heartbeat`.
+    - **``completed`` within the dedup TTL** → ``(None, <cached response>)``:
+      replay the stored body + status code without re-running.
+    - **live ``pending`` lease** → ``(None, <409 response>)``: a same-key
+      request is in progress with a current lease.
+    - **expired/ownerless-stale ``pending``** → the claim CAS takes over
+      atomically and returns a :class:`Claim` with a new ``owner_id``; the
+      previous holder's later mutations are fenced by that identity.
 
     Args:
         key: The tenant-scoped idempotency key.
 
     Returns:
-        ``(claimed, response)``. When ``claimed`` is True the caller owns the
-        run; otherwise ``response`` is the replay/409 to return immediately.
+        ``(claim, response)``. Exactly one is non-``None``: a claim handle
+        when this caller owns the run, or the response to return immediately
+        (replay/409).
     """
-    predetermined_id = str(uuid.uuid4())
+    owner_id = str(uuid.uuid4())
+    task_id = str(uuid.uuid4())
+    now = _now()
     with db_session() as conn:
-        claimed = IdempotencyRepository(conn).claim_task(
-            key=key, task_name=TASK_NAME, task_id=predetermined_id,
+        claimed = IdempotencyRepository(conn).claim_request_lease(
+            key=key,
+            task_name=TASK_NAME,
+            task_id=task_id,
+            owner_id=owner_id,
+            ttl_seconds=LEASE_TTL_SECONDS,
+            now=now,
+            legacy_stale_seconds=STALE_PENDING_SECONDS,
         )
     if claimed is not None:
-        return True, None
-
-    # Lost the claim — resolve why against the within-TTL row.
-    with db_readonly() as conn:
-        existing = IdempotencyRepository(conn).get_task(key)
-
-    if existing is not None and existing.get("status") == "completed":
-        return False, _replay_response(existing.get("result_json"))
-
-    if existing is not None and existing.get("status") == "pending":
-        # In-flight? Re-claim only if the prior claim is stale (dead request).
-        _release_stale_pending(key)
-        with db_session() as conn:
-            reclaimed = IdempotencyRepository(conn).claim_task(
-                key=key, task_name=TASK_NAME, task_id=predetermined_id,
-            )
-        if reclaimed is not None:
-            return True, None
-        return False, _conflict_response()
-
-    # Row vanished between claim and read (TTL cleanup / release race) — one
-    # more claim attempt; treat a persistent loss as a conflict.
-    with db_session() as conn:
-        reclaimed = IdempotencyRepository(conn).claim_task(
-            key=key, task_name=TASK_NAME, task_id=predetermined_id,
+        return (
+            Claim(
+                key=key,
+                owner_id=owner_id,
+                task_id=task_id,
+                ttl_seconds=LEASE_TTL_SECONDS,
+            ),
+            None,
         )
-    if reclaimed is not None:
-        return True, None
+
+    # The CAS lost: resolve why against the committed row. The upsert only
+    # withholds its RETURNING row for a blocker it did not replace, so the
+    # row is always visible here.
     with db_readonly() as conn:
         existing = IdempotencyRepository(conn).get_task(key)
+
     if existing is not None and existing.get("status") == "completed":
-        return False, _replay_response(existing.get("result_json"))
-    return False, _conflict_response()
+        return None, _replay_response(existing.get("result_json"))
+
+    # A pending row with a live lease (or an ownerless row still inside the
+    # legacy stale window): another request is in flight.
+    return None, _conflict_response()
 
 
-def finalize(key: str, response: Response) -> None:
-    """Cache a successful (2xx) response under ``key``; release otherwise.
+def renew(claim: Claim) -> bool:
+    """Renew ``claim``'s lease if it is still the current holder.
 
-    Stores ``{"status_code", "body"}`` in ``task_dedup.result_json`` so a
-    retry replays byte-for-byte. Non-2xx responses are not cached — the claim
-    is released so a genuine retry can still succeed (matches OpenAI).
+    This is the owner-conditional 续占 operation used by the heartbeat and by
+    callers driving a controlled clock.
 
     Args:
-        key: The tenant-scoped idempotency key claimed by :func:`claim_or_replay`.
+        claim: The claim handle returned by :func:`claim_or_replay`.
+
+    Returns:
+        ``True`` when the lease expiry was bumped; ``False`` when ownership
+        was lost (taken over after expiry, row terminal or gone).
+    """
+    try:
+        with db_session() as conn:
+            return IdempotencyRepository(conn).renew_request_lease(
+                key=claim.key,
+                owner_id=claim.owner_id,
+                ttl_seconds=claim.ttl_seconds,
+                now=_now(),
+            )
+    except Exception:
+        logger.exception(
+            "v1 idempotency lease renew failed for key=%s owner=%s",
+            claim.key,
+            claim.owner_id,
+        )
+        return False
+
+
+def finalize(claim: Claim, response: Response) -> bool:
+    """Cache a successful (2xx) response under ``claim``, or release otherwise.
+
+    The terminal write is conditional on ``claim.owner_id`` still owning the
+    pending row, so a stale holder's late completion is a no-op and cannot
+    overwrite the current holder's result. Non-2xx responses are not cached
+    — the claim is owner-scoped released so a genuine retry can still succeed
+    (matches OpenAI).
+
+    Args:
+        claim: The claim handle this request owns.
         response: The Flask response produced by running the request.
+
+    Returns:
+        ``True`` when this holder's result was committed (or its error claim
+        was released); ``False`` when the stale holder's operation was
+        fenced out. Best-effort DB failures are logged and return ``False``
+        rather than raising — the task response must not fail because the
+        dedup record could not be written.
     """
     status_code = response.status_code
     if not (200 <= status_code < 300):
-        release(key)
-        return
+        return release(claim)
     try:
         body = response.get_json(silent=True)
     except Exception:
@@ -207,30 +273,117 @@ def finalize(key: str, response: Response) -> None:
     result_json = {"status_code": status_code, "body": body}
     try:
         with db_session() as conn:
-            IdempotencyRepository(conn).finalize_task(
-                key=key, result_json=result_json, status="completed",
+            committed = IdempotencyRepository(conn).complete_request_lease(
+                key=claim.key,
+                owner_id=claim.owner_id,
+                result_json=result_json,
             )
     except Exception:
-        logger.exception("Failed to finalize v1 idempotency record for key=%s", key)
+        logger.exception(
+            "Failed to finalize v1 idempotency record for key=%s owner=%s",
+            claim.key,
+            claim.owner_id,
+        )
+        return False
+    if not committed:
+        logger.warning(
+            "v1 idempotency finalize fenced out: key=%s owner=%s is no longer "
+            "the lease holder; the current holder's result stands",
+            claim.key,
+            claim.owner_id,
+        )
+    return committed
 
 
-def release(key: str) -> None:
-    """Drop this request's ``pending`` claim so a retry can re-claim it.
+def release(claim: Claim) -> bool:
+    """Delete this request's pending claim on the error path, owner-scoped.
 
-    Used on the error path (non-2xx or an exception before finalize) so a
-    failed first attempt never blocks a legitimate retry for the full TTL.
+    A late release from a request whose lease was taken over matches no row
+    (the new holder's ``lease_owner_id`` differs), so it cannot delete the
+    new request's placeholder. Used on the error path (non-2xx or an
+    exception before finalize) so a failed first attempt never blocks a
+    legitimate retry.
+
+    Args:
+        claim: The claim handle this request owns.
+
+    Returns:
+        ``True`` when this holder's pending row was deleted; ``False`` when
+        the operation was fenced or the DB write failed.
     """
     try:
         with db_session() as conn:
-            conn.execute(
-                sql_text(
-                    "DELETE FROM task_dedup "
-                    "WHERE idempotency_key = :k AND status = 'pending'"
-                ),
-                {"k": key},
+            deleted = IdempotencyRepository(conn).release_request_lease(
+                key=claim.key,
+                owner_id=claim.owner_id,
             )
     except Exception:
-        logger.exception("Failed to release v1 idempotency claim for key=%s", key)
+        logger.exception(
+            "Failed to release v1 idempotency claim for key=%s owner=%s",
+            claim.key,
+            claim.owner_id,
+        )
+        return False
+    if not deleted:
+        logger.info(
+            "v1 idempotency release skipped (not the current holder): key=%s owner=%s",
+            claim.key,
+            claim.owner_id,
+        )
+    return deleted
+
+
+def start_lease_heartbeat(claim: Claim) -> Tuple[threading.Thread, threading.Event]:
+    """Spawn a daemon thread that renews ``claim`` every heartbeat interval.
+
+    Mirrors :func:`docsgpt.api.user.idempotency._start_lease_heartbeat` so
+    the HTTP and Celery lease heartbeats share shape and cadence. The renew
+    is owner-conditional; a lost lease is logged but does not kill the task
+    body — the running response still completes and its finalize is fenced
+    by the same identity check.
+
+    Args:
+        claim: The claim to keep alive.
+
+    Returns:
+        The started thread and its stop event; pass both to
+        :func:`stop_lease_heartbeat` when the request finishes.
+    """
+    stop_event = threading.Event()
+    thread = threading.Thread(
+        target=_lease_heartbeat_loop,
+        args=(claim, stop_event, LEASE_HEARTBEAT_INTERVAL),
+        daemon=True,
+        name=f"v1-idempotency-lease:{claim.key[:32]}",
+    )
+    thread.start()
+    return thread, stop_event
+
+
+def stop_lease_heartbeat(thread: threading.Thread, stop_event: threading.Event) -> None:
+    """Signal the heartbeat thread to exit and join with a short timeout."""
+    stop_event.set()
+    thread.join(timeout=10)
+
+
+def _lease_heartbeat_loop(
+    claim: Claim,
+    stop_event: threading.Event,
+    interval: int,
+) -> None:
+    """Renew the lease until stopped or ownership is lost.
+
+    A failed renewal (``False``) means another request took the lease after
+    expiry; log once per tick at warning level and keep ticking so a later
+    state change is still observable.
+    """
+    while not stop_event.wait(interval):
+        if not renew(claim):
+            logger.warning(
+                "v1 idempotency lease lost mid-request for key=%s owner=%s (another request may have taken over)",
+                claim.key,
+                claim.owner_id,
+            )
 
 
 def _replay_response(result_json: Optional[Dict[str, Any]]) -> Response:
@@ -249,9 +402,7 @@ def _conflict_response() -> Response:
         jsonify(
             {
                 "error": {
-                    "message": (
-                        "A request with this Idempotency-Key is already in progress"
-                    ),
+                    "message": ("A request with this Idempotency-Key is already in progress"),
                     "type": "idempotency_conflict",
                 }
             }
