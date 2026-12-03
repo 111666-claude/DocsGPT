@@ -3,21 +3,22 @@ import { useDispatch, useSelector } from 'react-redux';
 
 import { usePageVisible } from '../backgroundJobs/usePageVisible';
 import { selectToken } from '../preferences/preferenceSlice';
+import { useConnectionFallback } from '../runLive/useRunLive';
 import type { AppDispatch } from '../store';
 import type { WorkspaceState } from '../workspace/workspaceSlice';
 import { loadActivityNow, resetActivity } from './activitySlice';
 
 /**
- * A slow refresh while the tab is visible. Events keep the snapshot current;
- * this only catches what they can't say, such as an answer whose stream died
- * without ending.
- */
-export const ACTIVITY_REFRESH_MS = 60_000;
-
-/**
  * Keeps the Activity snapshot loaded for the whole app: the sidebar's marks
- * and count read it. Loads per token and when the tab comes back into view;
- * `activityListenerMiddleware` refetches after the events that change it.
+ * and count read it. Loads once per token and workspace, and when the tab
+ * comes back into view.
+ *
+ * Freshness is event-driven now: the global SSE stream feeds the ordered
+ * ``runLive`` kernel and the Activity pages overlay its updates directly.
+ * There is no slower timer whole-refetch. If the stream is down,
+ * {@link useConnectionFallback} short-polls the snapshot; when the stream
+ * recovers it stops the loop and runs one gap-fill read.
+ *
  * A new token clears what the last one loaded first, so its runs and marks
  * don't show until the new snapshot lands. A switch of workspace clears it
  * too (in the slice) and loads the new workspace's at once.
@@ -37,13 +38,13 @@ export default function useActivityLoader(): void {
     dispatch(resetActivity());
   }, [dispatch, token]);
 
+  // Snapshot-first load whenever the visible tab, token or workspace changes.
   useEffect(() => {
     if (!visible) return;
     void dispatch(loadActivityNow('poll'));
-    const timer = window.setInterval(
-      () => void dispatch(loadActivityNow('poll')),
-      ACTIVITY_REFRESH_MS,
-    );
-    return () => window.clearInterval(timer);
   }, [dispatch, token, visible, workspaceId]);
+
+  // Outage-only short polling + reconnect gap-fill. While healthy the stream
+  // events update the views incrementally and this starts no timer.
+  useConnectionFallback(() => void dispatch(loadActivityNow('poll')));
 }

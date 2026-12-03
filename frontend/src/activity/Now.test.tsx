@@ -24,6 +24,7 @@ import {
   type SSEEvent,
 } from '../notifications/notificationsSlice';
 import activityReducer, { loadActivityNow } from './activitySlice';
+import runLiveReducer from '../runLive/runLiveSlice';
 import Now from './Now';
 import type { NowSnapshot } from './types';
 
@@ -147,6 +148,7 @@ const makeStore = (snapshot: NowSnapshot = SNAPSHOT) => {
   const store = configureStore({
     reducer: {
       activity: activityReducer,
+      runLive: runLiveReducer,
       preference: () => ({ token: 'tok' }),
       connectors: () => ({
         connections: [

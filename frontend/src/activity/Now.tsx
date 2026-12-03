@@ -19,7 +19,7 @@ import {
   Wrench,
   type LucideIcon,
 } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useDispatch, useSelector } from 'react-redux';
 import { Link, useNavigate } from 'react-router-dom';
@@ -49,7 +49,13 @@ import {
 import { useClock } from '../hooks/useClock';
 import { selectMonitors } from '../monitors/monitorsSlice';
 import { selectToken } from '../preferences/preferenceSlice';
+import { mergeRunningWithLive } from '../runLive/pagePatches';
+import { selectLiveRunRecordsMap } from '../runLive/runLiveSlice';
+import { compareOrder } from '../runLive/ordering';
+import type { LiveRunRecord } from '../runLive/contract';
 import type { AppDispatch } from '../store';
+import { PERSONAL_WORKSPACE } from '../workspace/requestWorkspace';
+import type { WorkspaceState } from '../workspace/workspaceSlice';
 import {
   formatCount,
   formatRelative,
@@ -164,9 +170,32 @@ export default function Now() {
   const connections = useSelector(selectConnections);
   const monitors = useSelector(selectMonitors);
   const summary = useActivitySummary();
+  // The event stream overlays the snapshot's running list: a start, a tool
+  // step or an end updates the rows immediately instead of waiting for the
+  // next snapshot poll. Records of another workspace are filtered by the
+  // same scope rule as the activity slice.
+  const workspaceId = useSelector(
+    (state: { workspace?: WorkspaceState }) =>
+      state.workspace?.current ?? PERSONAL_WORKSPACE,
+  );
+  const liveRunsMap = useSelector(selectLiveRunRecordsMap);
+  const liveRecords = useMemo<LiveRunRecord[]>(
+    () =>
+      Object.values(liveRunsMap)
+        .filter((record) => record.workspaceId === workspaceId)
+        .sort((a, b) => compareOrder(b.order, a.order)),
+    [liveRunsMap, workspaceId],
+  );
+  const runningItems = useMemo(
+    () =>
+      snapshot
+        ? mergeRunningWithLive(snapshot.running, liveRecords, workspaceId)
+        : [],
+    [snapshot, liveRecords, workspaceId],
+  );
   // Stopwatches need every second; with nothing running, the overdue marks
   // and "in 5 min" only need the minute.
-  const clock = useClock(true, snapshot?.running.length ? 1000 : 30_000);
+  const clock = useClock(true, runningItems.length ? 1000 : 30_000);
   const listNames = (names: string[]) =>
     new Intl.ListFormat(intlLocale(i18n.language), {
       type: 'conjunction',
@@ -206,16 +235,12 @@ export default function Now() {
   const watching = monitors.filter((monitor) => monitor.status === 'active');
   const running =
     filter === 'all'
-      ? snapshot.running
-      : snapshot.running.filter((item) =>
-          FILTER_KINDS[filter].includes(item.kind),
-        );
+      ? runningItems
+      : runningItems.filter((item) => FILTER_KINDS[filter].includes(item.kind));
   const firstApproval = snapshot.needs_you.find(
     (item): item is ApprovalItem => item.kind === 'approval',
   );
-  const background = snapshot.running.filter(
-    (item) => item.kind === 'job',
-  ).length;
+  const background = runningItems.filter((item) => item.kind === 'job').length;
   // The first run still ahead: an overdue one is due now, not next.
   const next = snapshot.up_next.find(
     (item) => Date.parse(item.next_run_at) >= clock,
@@ -693,7 +718,7 @@ export default function Now() {
         <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
           <StatCard
             label={t('activity.now.stats.running')}
-            value={summary.running}
+            value={runningItems.length}
             sub={
               background > 0
                 ? t('activity.now.stats.background', {
@@ -797,7 +822,7 @@ export default function Now() {
           <SectionHeader
             className="mb-3"
             title={t('activity.now.runningTitle')}
-            count={snapshot.running.length}
+            count={runningItems.length}
             actions={
               <ToggleGroup
                 type="single"

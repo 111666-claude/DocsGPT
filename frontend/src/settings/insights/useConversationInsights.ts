@@ -3,6 +3,11 @@ import { useSelector } from 'react-redux';
 
 import userService from '../../api/services/userService';
 import { selectToken } from '../../preferences/preferenceSlice';
+import { applyInsightsDelta } from '../../runLive/pagePatches';
+import {
+  useConnectionFallback,
+  useRunLiveUpdates,
+} from '../../runLive/useRunLive';
 import type { ConversationInsights } from '../types';
 import {
   insightsState,
@@ -38,13 +43,23 @@ async function fetchInsights(
 
 /**
  * The window's conversation insights (POST /api/get_conversation_insights),
- * fetched again when the agent or the time filter changes.
+ * fetched once when the agent or the time filter changes (the snapshot).
  *
- * While the sweep is still labelling the window (`analyzing` or `partial`)
- * it also asks again every `INSIGHTS_REFRESH_MS`, and as soon as a hidden tab
- * comes back, until the window is labelled. Those refreshes are quiet: the
- * current figures stay on screen until the new ones arrive, and a failed
- * refresh keeps them (the next period tries again).
+ * After the snapshot, the current user's ordered run event stream updates
+ * the figures incrementally: lifecycle events may carry additive coverage
+ * deltas (``payload.insights.coverage``), applied through the same ordering
+ * and duplicate guards as the run records, so a repeated or out-of-order
+ * event cannot move the statistics backwards.
+ *
+ * While the sweep is still labelling the window (``analyzing`` or
+ * ``partial``) it also asks again every ``INSIGHTS_REFRESH_MS``, and as soon
+ * as a hidden tab comes back, until the window is labelled. Those refreshes
+ * are quiet: the current figures stay on screen until the new ones arrive,
+ * and a failed refresh keeps them (the next period tries again).
+ *
+ * Independently of the labelling sweep, the shared connection fallback
+ * short-polls while the SSE stream is unhealthy and runs one gap-fill read
+ * when it recovers; the timer stops on recovery.
  *
  * Args:
  *   agentId: The agent's id, or nothing for the whole account.
@@ -79,6 +94,18 @@ export function useConversationInsights(
       });
   }, [agentId, filter, token, reloadKey]);
 
+  /** Quiet refresh: keeps the figures on screen; a stale answer is dropped. */
+  const quietRefresh = useCallback(() => {
+    const id = ++requestId.current;
+    fetchInsights(agentId, filter, token)
+      .then((body) => {
+        if (id === requestId.current) setState({ status: 'ready', data: body });
+      })
+      .catch(() => {
+        // Keep the figures on screen; the next period / reconnect tries again.
+      });
+  }, [agentId, filter, token]);
+
   const labelling = STILL_LABELLING.includes(
     insightsState(state.status, state.data),
   );
@@ -87,15 +114,7 @@ export function useConversationInsights(
     if (!labelling) return;
     const refresh = () => {
       if (document.hidden) return;
-      const id = ++requestId.current;
-      fetchInsights(agentId, filter, token)
-        .then((body) => {
-          if (id === requestId.current)
-            setState({ status: 'ready', data: body });
-        })
-        .catch(() => {
-          // Keep the figures on screen; the next period asks again.
-        });
+      quietRefresh();
     };
     const timer = window.setInterval(refresh, INSIGHTS_REFRESH_MS);
     document.addEventListener('visibilitychange', refresh);
@@ -103,7 +122,27 @@ export function useConversationInsights(
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [labelling, agentId, filter, token]);
+  }, [labelling, quietRefresh]);
+
+  // Outage-only polling + reconnect gap-fill for the Insights snapshot.
+  useConnectionFallback(quietRefresh);
+
+  // Incremental statistics from the ordered run event stream. The kernel
+  // already dropped duplicates and stale-ordered events before this fires.
+  useRunLiveUpdates((update) => {
+    const delta = update.insightsDelta;
+    if (!delta?.coverage) return;
+    // An agent page only takes deltas attributed to that agent; the account
+    // page (no agentId) takes every scoped delta.
+    if (agentId && update.run.agentId && update.run.agentId !== agentId) {
+      return;
+    }
+    setState((prev) =>
+      prev.data
+        ? { ...prev, data: applyInsightsDelta(prev.data, delta) }
+        : prev,
+    );
+  });
 
   const retry = useCallback(() => setReloadKey((key) => key + 1), []);
   return { ...state, retry };

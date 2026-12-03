@@ -8,6 +8,11 @@ const store = vi.hoisted(() => ({
   state: {
     preference: { token: 'token', agents: [] as unknown[] },
     activity: { now: null as object | null, revision: 0 },
+    // The new live layer gates its fallback polling on the SSE health.
+    // Default healthy so the page never starts a timer in the row tests.
+    notifications: {
+      health: 'healthy' as 'connecting' | 'healthy' | 'unhealthy',
+    },
   },
 }));
 vi.mock('react-redux', () => ({
@@ -60,6 +65,7 @@ vi.mock('../api/services/userService', () => ({
 import { MemoryRouter } from 'react-router-dom';
 
 import Logs, { typeFilterParams } from './Logs';
+import { FALLBACK_POLL_MS } from '../runLive/syncController';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -667,21 +673,55 @@ describe('Logs running rows', () => {
     expect(container.textContent).toContain('#119#');
   });
 
-  it('polls a run with the token in use now', async () => {
-    // A signed-in session's token is renewed while the page stays open.
+  it('short-polls a running run while the stream is down, with the token in use now', async () => {
+    // A signed-in session's token is renewed while the page stays open. The
+    // new live layer polls only behind the SSE health machine.
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
     vi.setSystemTime(NOW);
     getLogs.mockResolvedValue(page([answer]));
-    await act(async () => root.render(<Logs />));
-    store.state.preference.token = 'renewed';
+    store.state.notifications.health = 'unhealthy';
+    try {
+      await act(async () => root.render(<Logs />));
+      // Initial page load plus the immediate outage poll have both landed.
+      expect(getLogs).toHaveBeenCalled();
+      getLogs.mockClear();
+
+      store.state.preference.token = 'renewed';
+      await act(async () => root.render(<Logs />));
+
+      // One fallback period fires exactly one refresh, using the renewed token.
+      await act(async () => vi.advanceTimersByTimeAsync(FALLBACK_POLL_MS));
+      expect(getLogs).toHaveBeenCalledTimes(1);
+      expect(getLogs.mock.calls[0][1]).toBe('renewed');
+
+      // Recovery stops the interval and issues one gap-fill, still with the
+      // current token; later timer periods request nothing.
+      store.state.notifications.health = 'healthy';
+      await act(async () => root.render(<Logs />));
+      expect(getLogs).toHaveBeenCalledTimes(2);
+      expect(getLogs.mock.calls[1][1]).toBe('renewed');
+
+      getLogs.mockClear();
+      await act(async () => vi.advanceTimersByTimeAsync(FALLBACK_POLL_MS * 5));
+      expect(getLogs).not.toHaveBeenCalled();
+    } finally {
+      store.state.preference.token = 'token';
+      store.state.notifications.health = 'healthy';
+    }
+  });
+
+  it('does not start the fallback loop while the stream is healthy', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(NOW);
+    getLogs.mockResolvedValue(page([answer]));
+    store.state.notifications.health = 'healthy';
     try {
       await act(async () => root.render(<Logs />));
       getLogs.mockClear();
-      await act(async () => vi.advanceTimersByTime(30_000));
-      expect(getLogs).toHaveBeenCalledTimes(1);
-      expect(getLogs.mock.calls[0][1]).toBe('renewed');
+      await act(async () => vi.advanceTimersByTimeAsync(FALLBACK_POLL_MS * 3));
+      expect(getLogs).not.toHaveBeenCalled();
     } finally {
-      store.state.preference.token = 'token';
+      store.state.notifications.health = 'healthy';
     }
   });
 

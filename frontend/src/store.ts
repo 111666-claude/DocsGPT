@@ -19,6 +19,7 @@ import {
 import { sharedConversationSlice } from './conversation/sharedConversationSlice';
 import actionToastReducer from './notifications/actionToastSlice';
 import notificationsReducer from './notifications/notificationsSlice';
+import runLiveReducer from './runLive/runLiveSlice';
 import {
   getStoredRecentDocs,
   getStoredRecentFolders,
@@ -87,6 +88,7 @@ const store = configureStore({
     agentPreview: agentPreviewReducer,
     workflowPreview: workflowPreviewReducer,
     notifications: notificationsReducer,
+    runLive: runLiveReducer,
     actionToast: actionToastReducer,
     schedules: schedulesReducer,
     teams: teamsReducer,

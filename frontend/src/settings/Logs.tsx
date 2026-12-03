@@ -16,6 +16,14 @@ import {
 } from '../activity/activitySlice';
 import { formatElapsed, workflowStep } from '../activity/format';
 import {
+  patchLogsPagesWithUpdate,
+  type LogViewFilter,
+} from '../runLive/pagePatches';
+import {
+  useConnectionFallback,
+  useRunLiveUpdates,
+} from '../runLive/useRunLive';
+import {
   agentImprovePath,
   canImproveAgent,
   useKnownAgent,
@@ -68,10 +76,6 @@ import {
 } from './logsPage';
 import { formatDurationMs } from './traces/traceUtils';
 import { AgentTopic, LogData, TraceRef } from './types';
-
-/** How often page 1 reloads while it shows a run: runs by other people on a
- * shared agent send their events to them, not to the owner. */
-const RUNNING_POLL_MS = 30_000;
 
 /** Rows per page. */
 const PAGE_SIZE = 10;
@@ -463,19 +467,36 @@ export default function Logs({ agentId, analytics, agent }: LogsProps) {
     void refreshLoadedPages();
   }, [activityRevision, runningKey]);
 
-  // The poll calls this render's refresh, not the one it started with: that
-  // one's token may have been renewed since.
+  // The fallback calls this render's refresh, not the one it started with:
+  // that one's token may have been renewed since.
   const refreshRef = useRef(refreshLoadedPages);
   refreshRef.current = refreshLoadedPages;
   const showsRunning = logs.some((log) => log.running);
-  useEffect(() => {
-    if (!showsRunning) return;
-    const timer = window.setInterval(
-      () => void refreshRef.current(),
-      RUNNING_POLL_MS,
+
+  // The event stream is the live path: while it is healthy, run start / tool
+  // completion / end events patch the loaded rows incrementally with no timer.
+  // Only while the stream is down does the shared fallback short-poll this
+  // refresh; one gap-fill runs on recovery and the loop stops immediately.
+  useConnectionFallback(() => void refreshRef.current(), {
+    active: showsRunning,
+  });
+
+  // Apply the current user's ordered run events to the loaded pages. The
+  // callback ref inside the hook always sees this render's filters, so a
+  // filter/agent change keeps every patch inside the active view.
+  const liveFilter: LogViewFilter = {
+    agentId,
+    level: levelFilter,
+    type: typeFilter,
+    search,
+    label: labelFilter,
+    conversation: conversationFilter,
+  };
+  useRunLiveUpdates((update) => {
+    setLogsByPage((pages) =>
+      patchLogsPagesWithUpdate(pages, update, liveFilter),
     );
-    return () => window.clearInterval(timer);
-  }, [showsRunning, filterKey]);
+  });
 
   const levelOptions = [
     { label: t('settings.logs.levels.all'), value: 'all' },
