@@ -309,6 +309,10 @@ export default function Tools() {
       timeout: config.timeout || 30,
       oauth_scopes: oauthScopes,
       has_encrypted_credentials: !!config.has_encrypted_credentials,
+      // Names + presence only; values stay sealed on the server.
+      custom_headers: Array.isArray(config.custom_headers)
+        ? config.custom_headers
+        : [],
       access: roleOf(tool),
       owner_label: tool.owner_label ?? null,
     });

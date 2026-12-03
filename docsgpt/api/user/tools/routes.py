@@ -1018,6 +1018,11 @@ class GetTools(Resource):
                 if tool_copy.get("name") == "api_tool":
                     # Header / query-param values are secrets for everyone.
                     tool_copy["config"] = mask_api_tool_config(tool_copy.get("config") or {})
+                if tool_copy.get("name") == "mcp_tool":
+                    # Custom header values are sealed: return names + presence only.
+                    from docsgpt.api.user.tools.mcp import _mask_tool_config_headers
+
+                    _mask_tool_config_headers(tool_copy.get("config") or {})
                 tool_copy["ownership"] = ownership
                 tool_copy["created_by"] = created_by_payload(row, creators)
                 tool_copy.update(filing.fields(row["id"]))

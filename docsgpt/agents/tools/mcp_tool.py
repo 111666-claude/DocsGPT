@@ -67,6 +67,7 @@ from docsgpt.cache import get_redis_instance
 from docsgpt.core.settings import settings
 from docsgpt.events.keys import stream_key
 from docsgpt.security.encryption import decrypt_credentials
+from docsgpt.security.mcp_headers import decrypt_custom_headers
 from docsgpt.security.safe_url import UnsafeUserUrlError, guarded_async_client, validate_user_base_url
 
 logger = logging.getLogger(__name__)
@@ -366,7 +367,12 @@ class MCPTool(Tool):
         self.transport_type = config.get("transport_type", "auto")
         self.auth_type = config.get("auth_type", "none")
         self.timeout = config.get("timeout", 30)
-        self.custom_headers = config.get("headers", {})
+        # Sealed custom headers are owner-bound secrets: open them first, then
+        # layer any legacy plain ``headers`` on top so a stored value can never
+        # be overridden by an unsigned config field. A blob this owner can't
+        # open raises rather than silently sending the request without its gate.
+        sealed_headers = decrypt_custom_headers(config.get("encrypted_headers"), user_id) if user_id else {}
+        self.custom_headers = {**sealed_headers, **(config.get("headers") or {})}
 
         self.auth_credentials = {}
         if config.get("encrypted_credentials") and user_id:
@@ -470,7 +476,11 @@ class MCPTool(Tool):
             auth_key = f"basic:{username}:{_secret_token(password)}" if password else f"basic:{username}"
         else:
             auth_key = "none"
-        return f"{self.server_url}#{self.transport_type}#{auth_key}"
+        # Distinct custom headers (a workspace gate, a tenant id) must not share
+        # a cached client: hash the whole header block, names included, without
+        # keeping any raw value in the key string.
+        header_token = _secret_token(json.dumps(self.custom_headers, sort_keys=True)) if self.custom_headers else "none"
+        return f"{self.server_url}#{self.transport_type}#{auth_key}#headers:{header_token}"
 
     def _setup_client(self):
         global _mcp_clients_cache

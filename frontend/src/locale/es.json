@@ -5625,12 +5625,28 @@
           "bearer": "token",
           "password": "contraseña"
         },
+        "customHeaders": {
+          "add": "Añadir encabezado",
+          "description": "Envía encabezados adicionales con cada solicitud. Los valores se guardan cifrados y no se vuelven a mostrar.",
+          "headerName": "Nombre del encabezado",
+          "headerValue": "Valor del encabezado",
+          "remove": "Eliminar encabezado",
+          "savedValuePlaceholder": "Guardado: déjalo vacío para conservarlo",
+          "title": "Encabezados personalizados",
+          "valuePlaceholder": "Valor del encabezado"
+        },
         "defaultServerName": "Mi servidor MCP",
         "discoveredTools_many": "{{formatted}} acciones encontradas",
         "discoveredTools_one": "{{formatted}} acción encontrada",
         "discoveredTools_other": "{{formatted}} acciones encontradas",
         "errors": {
           "apiKeyRequired": "La clave de API es obligatoria",
+          "headerDuplicate": "Cada nombre de encabezado solo puede usarse una vez",
+          "headerNameInvalid": "Los nombres de encabezado solo pueden usar letras, dígitos y - _ ., sin espacios ni dos puntos",
+          "headerNameRequired": "Introduce un nombre para el encabezado",
+          "headerReserved": "El encabezado {{name}} lo establece la autenticación configurada y no se puede sobrescribir",
+          "headerValueControl": "Los valores de encabezado no pueden contener saltos de línea ni otros caracteres de control",
+          "headerValueRequired": "Introduce un valor para el encabezado",
           "invalidUrl": "Introduce una URL válida",
           "nameRequired": "El nombre del servidor es obligatorio",
           "oauthFailed": "El inicio de sesión con OAuth falló o se canceló",

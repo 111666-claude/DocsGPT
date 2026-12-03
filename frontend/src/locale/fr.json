@@ -5625,12 +5625,28 @@
           "bearer": "jeton",
           "password": "mot de passe"
         },
+        "customHeaders": {
+          "add": "Ajouter un en-tête",
+          "description": "Envoyez des en-têtes supplémentaires avec chaque requête. Les valeurs sont stockées chiffrées et ne sont jamais réaffichées.",
+          "headerName": "Nom de l'en-tête",
+          "headerValue": "Valeur de l'en-tête",
+          "remove": "Supprimer l'en-tête",
+          "savedValuePlaceholder": "Enregistré — laissez vide pour conserver",
+          "title": "En-têtes personnalisés",
+          "valuePlaceholder": "Valeur de l'en-tête"
+        },
         "defaultServerName": "Mon serveur MCP",
         "discoveredTools_many": "{{formatted}} actions trouvées",
         "discoveredTools_one": "{{formatted}} action trouvée",
         "discoveredTools_other": "{{formatted}} actions trouvées",
         "errors": {
           "apiKeyRequired": "La clé API est obligatoire",
+          "headerDuplicate": "Chaque nom d'en-tête ne peut être utilisé qu'une seule fois",
+          "headerNameInvalid": "Les noms d'en-tête ne peuvent utiliser que des lettres, des chiffres et - _ ., sans espace ni deux-points",
+          "headerNameRequired": "Saisissez un nom pour l'en-tête",
+          "headerReserved": "L'en-tête {{name}} est défini par l'authentification configurée et ne peut pas être remplacé",
+          "headerValueControl": "Les valeurs d'en-tête ne peuvent pas contenir de saut de ligne ni d'autre caractère de contrôle",
+          "headerValueRequired": "Saisissez une valeur pour l'en-tête",
           "invalidUrl": "Saisissez une URL valide",
           "nameRequired": "Le nom du serveur est obligatoire",
           "oauthFailed": "La connexion OAuth a échoué ou a été annulée",

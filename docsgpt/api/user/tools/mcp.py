@@ -38,6 +38,14 @@ from docsgpt.connectors.team import (
 from docsgpt.core.url_validation import SSRFError, validate_url
 from docsgpt.guardrails import tool_descriptions
 from docsgpt.security.encryption import decrypt_credentials, encrypt_credentials
+from docsgpt.security.mcp_headers import (
+    CONFIG_CUSTOM_HEADERS,
+    CONFIG_ENCRYPTED_HEADERS,
+    InvalidHeader,
+    decrypt_custom_headers,
+    mask_stored_headers,
+    seal_custom_headers,
+)
 from docsgpt.storage.db.repositories.connector_sessions import (
     ConnectorSessionsRepository,
 )
@@ -76,8 +84,106 @@ def _sanitize_mcp_transport(config):
     for key in _TEAM_SIGN_IN_KEYS:
         config.pop(key, None)
     config.pop(REMOVED_CONNECTION_KEY, None)
+    # The envelope is server-written: a client can never set or clear it
+    # directly, only replace the header entries that get re-sealed.
+    config.pop(CONFIG_ENCRYPTED_HEADERS, None)
     config["transport_type"] = transport_type
     return transport_type
+
+
+def _header_entries(config):
+    """The raw custom-header entries a client sent (defaulting to none)."""
+    entries = config.get(CONFIG_CUSTOM_HEADERS)
+    return entries if isinstance(entries, list) else []
+
+
+def _api_key_header_name(config):
+    return (config.get("api_key_header") or "X-API-Key").strip() or "X-API-Key"
+
+
+def _validate_request_headers(config):
+    """Validate the wire/reserved rules of the request's custom-header entries.
+
+    Runs before any branch (including a team OAuth sign-in that returns early)
+    so an illegal or reserved header is refused without building a client. A
+    blank value is allowed here: it is the write-only "keep the stored value"
+    marker that :func:`seal_custom_headers` resolves.
+
+    Raises:
+        InvalidHeader: An entry's name/value breaks a rule.
+    """
+    from docsgpt.security.mcp_headers import validate_header_entries
+
+    to_validate = []
+    for entry in _header_entries(config):
+        if not isinstance(entry, dict):
+            to_validate.append(entry)  # let the validator reject the shape
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue  # an unused, blank row
+        value = str(entry.get("value") or "").strip()
+        if not value and entry.get("has_value"):
+            continue  # a masked field kept unchanged
+        if value:
+            to_validate.append({"name": name, "value": value})
+        # A named row with no value and no stored marker falls through to the
+        # save/test sealing step, which rejects it as a missing value.
+    validate_header_entries(
+        to_validate,
+        auth_type=config.get("auth_type", "none"),
+        api_key_header=_api_key_header_name(config),
+    )
+
+
+def _seal_headers(config, existing_config, owner_id, *, origin_changed=False):
+    """Validate and seal ``config``'s custom headers against the stored config.
+
+    Returns the ``{custom_headers, encrypted_headers}`` fields to persist.
+    Raises :class:`InvalidHeader` on any wire or reserved-name violation.
+    """
+    return seal_custom_headers(
+        _header_entries(config),
+        existing_config or {},
+        owner_id,
+        origin_changed=origin_changed,
+        auth_type=config.get("auth_type", "none"),
+        api_key_header=_api_key_header_name(config),
+    )
+
+
+def _mask_tool_config_headers(config):
+    """Strip every custom-header value from a tool config returned to a client.
+
+    New rows keep only names plus ``has_value`` in ``custom_headers``; the
+    sealed envelope and any legacy plain ``headers`` dict are removed so a
+    value can never be read back.
+    """
+    if not isinstance(config, dict):
+        return
+    if CONFIG_CUSTOM_HEADERS in config:
+        config[CONFIG_CUSTOM_HEADERS] = mask_stored_headers(config)
+    config.pop(CONFIG_ENCRYPTED_HEADERS, None)
+    # A row written before sealing could hold a plain header map: never echo it.
+    config.pop("headers", None)
+
+
+def _request_headers(config, existing_doc, owner_id, *, origin_changed=False):
+    """The plain ``{name: value}`` headers an outbound test/discovery call sends.
+
+    A blank masked field keeps the stored value (the form shows no value); a
+    new value replaces it; a removed row drops it. The merge is sealed first so
+    the same validation and keep/clear rules apply as on a save, then the
+    envelope is opened for the outbound request.
+
+    Raises:
+        InvalidHeader: An entry breaks a wire or reserved-name rule.
+    """
+    existing_config = (existing_doc or {}).get("config") or {}
+    sealed = _seal_headers(
+        config, existing_config, owner_id, origin_changed=origin_changed,
+    )
+    return decrypt_custom_headers(sealed[CONFIG_ENCRYPTED_HEADERS], owner_id)
 
 
 def _extract_auth_credentials(config):
@@ -610,6 +716,9 @@ class TestMCPServerConfig(Resource):
             policy_error = _mcp_policy_error(config)
             if policy_error is not None:
                 return policy_error
+            # Reject illegal/reserved headers before any branch (a team OAuth
+            # sign-in below can return without reaching the sealing step).
+            _validate_request_headers(config)
 
             team = _team_sign_in(data, user, config)
             if isinstance(team, TeamSignIn):
@@ -619,9 +728,21 @@ class TestMCPServerConfig(Resource):
             ctx = _existing_mcp_context(data.get("id"), user, config)
             if not isinstance(ctx, tuple):
                 return ctx
-            _existing_doc, owner_id, _is_owner, _moved, auth_credentials = ctx
+            existing_doc, owner_id, _is_owner, moved, auth_credentials = ctx
             test_config = config.copy()
             test_config["auth_credentials"] = auth_credentials
+            # The list form is for storage/masking only; the tool reads a plain
+            # ``headers`` dict for the outbound call.
+            test_config.pop(CONFIG_CUSTOM_HEADERS, None)
+            try:
+                test_config["headers"] = _request_headers(
+                    config, existing_doc, owner_id, origin_changed=bool(moved),
+                )
+            except InvalidHeader as exc:
+                current_app.logger.warning("Rejected MCP custom header on a test: %s", exc)
+                return make_response(
+                    jsonify({"success": False, "error": str(exc), "message": str(exc)}), 400,
+                )
 
             mcp_tool = MCPTool(config=test_config, user_id=owner_id)
             result = mcp_tool.test_connection()
@@ -665,6 +786,12 @@ class TestMCPServerConfig(Resource):
         except InvalidServerUrl as e:
             current_app.logger.warning(f"Invalid MCP server test request: {e}")
             return _invalid_server_url_response(e)
+        except InvalidHeader as e:
+            current_app.logger.warning("Invalid MCP custom header on test: %s", e)
+            return make_response(
+                jsonify({"success": False, "error": str(e), "message": str(e)}),
+                400,
+            )
         except ValueError as e:
             current_app.logger.warning(f"Invalid MCP server test request: {e}")
             return make_response(
@@ -751,6 +878,7 @@ class MCPServerSave(Resource):
             policy_error = _mcp_policy_error(config)
             if policy_error is not None:
                 return policy_error
+            _validate_request_headers(config)
 
             team = _team_sign_in(data, user, config)
             if team is not None and not isinstance(team, TeamSignIn):
@@ -773,6 +901,23 @@ class MCPServerSave(Resource):
             auth_type = config.get("auth_type", "none")
             mcp_config = config.copy()
             mcp_config["auth_credentials"] = merged_credentials
+            # Resolve the custom headers before discovery: validate the entries,
+            # keep masked values from the stored config, and hand the outbound
+            # call a plain ``headers`` dict while only the sealed envelope and
+            # the names are stored below.
+            existing_config = (existing_doc or {}).get("config") if existing_doc is not None else {}
+            try:
+                request_headers = _request_headers(
+                    config, existing_doc, owner_id,
+                    origin_changed=bool(existing_config and _mcp_origin_changed(config, existing_config)),
+                )
+            except InvalidHeader as exc:
+                current_app.logger.warning("Rejected MCP custom header on a save: %s", exc)
+                return make_response(
+                    jsonify({"success": False, "error": str(exc), "message": str(exc)}), 400,
+                )
+            mcp_config.pop(CONFIG_CUSTOM_HEADERS, None)
+            mcp_config["headers"] = request_headers
             connection_revision = None if team_owned else _mcp_connection_revision(owner_id, config, auth_type)
             oauth_result: dict = {}
 
@@ -832,6 +977,21 @@ class MCPServerSave(Resource):
                 storage_config["encrypted_credentials"] = encrypt_credentials(
                     merged_credentials, owner_id
                 )
+
+            # Custom header values are owner-bound secrets: only the names stay
+            # in clear text; the values move into a sealed envelope. Plain
+            # ``headers`` / a client-supplied envelope are never persisted.
+            storage_config.pop("headers", None)
+            storage_config.pop(CONFIG_ENCRYPTED_HEADERS, None)
+            header_fields = seal_custom_headers(
+                _header_entries(config),
+                existing_config,
+                owner_id,
+                origin_changed=bool(existing_config and _mcp_origin_changed(config, existing_config)),
+                auth_type=auth_type,
+                api_key_header=_api_key_header_name(config),
+            )
+            storage_config.update(header_fields)
 
             for field in [
                 "api_key",
@@ -991,6 +1151,13 @@ class MCPServerSave(Resource):
         except InvalidServerUrl as e:
             current_app.logger.warning(f"Invalid MCP server save request: {e}")
             return _invalid_server_url_response(e)
+        except InvalidHeader as e:
+            # The message names the offending header name, never its value.
+            current_app.logger.warning("Invalid MCP custom header on save: %s", e)
+            return make_response(
+                jsonify({"success": False, "error": str(e), "message": str(e)}),
+                400,
+            )
         except ValueError as e:
             current_app.logger.warning(f"Invalid MCP server save request: {e}")
             return make_response(

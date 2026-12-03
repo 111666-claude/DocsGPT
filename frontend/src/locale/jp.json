@@ -5386,11 +5386,27 @@
           "bearer": "トークン",
           "password": "パスワード"
         },
+        "customHeaders": {
+          "add": "ヘッダーを追加",
+          "description": "すべてのリクエストに追加のヘッダーを送信します。値は暗号化して保存され、再表示されることはありません。",
+          "headerName": "ヘッダー名",
+          "headerValue": "ヘッダー値",
+          "remove": "ヘッダーを削除",
+          "savedValuePlaceholder": "保存済み — 維持する場合は空欄のままにしてください",
+          "title": "カスタムヘッダー",
+          "valuePlaceholder": "ヘッダー値"
+        },
         "defaultServerName": "マイ MCP サーバー",
         "discoveredTools_one": "{{formatted}} 件のアクションが見つかりました",
         "discoveredTools_other": "{{formatted}} 件のアクションが見つかりました",
         "errors": {
           "apiKeyRequired": "API キーは必須です",
+          "headerDuplicate": "各ヘッダー名は一度だけ使用できます",
+          "headerNameInvalid": "ヘッダー名に使えるのは英字、数字、- _ . のみで、空白やコロンは使えません",
+          "headerNameRequired": "ヘッダー名を入力してください",
+          "headerReserved": "{{name}} ヘッダーは設定された認証で使用されるため上書きできません",
+          "headerValueControl": "ヘッダー値に改行やその他の制御文字を含めることはできません",
+          "headerValueRequired": "ヘッダーの値を入力してください",
           "invalidUrl": "有効な URL を入力してください",
           "nameRequired": "サーバー名は必須です",
           "oauthFailed": "OAuth サインインが失敗したか、キャンセルされました",

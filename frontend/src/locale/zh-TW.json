@@ -5386,11 +5386,27 @@
           "bearer": "權杖",
           "password": "密碼"
         },
+        "customHeaders": {
+          "add": "新增標頭",
+          "description": "在每個請求中傳送額外標頭。值會加密儲存，且不會再次顯示。",
+          "headerName": "標頭名稱",
+          "headerValue": "標頭值",
+          "remove": "移除標頭",
+          "savedValuePlaceholder": "已儲存 — 留空即可保留",
+          "title": "自訂標頭",
+          "valuePlaceholder": "標頭值"
+        },
         "defaultServerName": "我的 MCP 伺服器",
         "discoveredTools_one": "找到 {{formatted}} 個動作",
         "discoveredTools_other": "找到 {{formatted}} 個動作",
         "errors": {
           "apiKeyRequired": "API 金鑰為必填",
+          "headerDuplicate": "每個標頭名稱只能使用一次",
+          "headerNameInvalid": "標頭名稱只能使用字母、數字和 - _ .，不能包含空格或冒號",
+          "headerNameRequired": "請輸入標頭名稱",
+          "headerReserved": "{{name}} 標頭由已設定的驗證所使用，無法覆寫",
+          "headerValueControl": "標頭值不能包含換行或其他控制字元",
+          "headerValueRequired": "請輸入標頭的值",
           "invalidUrl": "輸入有效的 URL",
           "nameRequired": "伺服器名稱為必填",
           "oauthFailed": "OAuth 登入失敗或已取消",

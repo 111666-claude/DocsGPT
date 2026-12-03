@@ -5443,11 +5443,27 @@
           "bearer": "token",
           "password": "password"
         },
+        "customHeaders": {
+          "add": "Add header",
+          "description": "Send extra headers with every request. Values are stored encrypted and never shown again.",
+          "headerName": "Header name",
+          "headerValue": "Header value",
+          "remove": "Remove header",
+          "savedValuePlaceholder": "Saved — leave empty to keep",
+          "title": "Custom headers",
+          "valuePlaceholder": "Header value"
+        },
         "defaultServerName": "My MCP server",
         "discoveredTools_one": "{{formatted}} action found",
         "discoveredTools_other": "{{formatted}} actions found",
         "errors": {
           "apiKeyRequired": "API key is required",
+          "headerDuplicate": "Each header name can be used only once",
+          "headerNameInvalid": "Header names can use letters, digits and - _ . only, with no spaces or ':'",
+          "headerNameRequired": "Enter a name for the header",
+          "headerReserved": "The {{name}} header is set by the configured authentication and can't be overridden",
+          "headerValueControl": "Header values can't contain line breaks or other control characters",
+          "headerValueRequired": "Enter a value for the header",
           "invalidUrl": "Enter a valid URL",
           "nameRequired": "Server name is required",
           "oauthFailed": "OAuth sign-in failed or was cancelled",

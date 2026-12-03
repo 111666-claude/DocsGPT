@@ -5422,11 +5422,27 @@
           "bearer": "Token",
           "password": "Passwort"
         },
+        "customHeaders": {
+          "add": "Header hinzufügen",
+          "description": "Sende bei jeder Anfrage zusätzliche Header. Werte werden verschlüsselt gespeichert und nie wieder angezeigt.",
+          "headerName": "Headername",
+          "headerValue": "Headerwert",
+          "remove": "Header entfernen",
+          "savedValuePlaceholder": "Gespeichert — leer lassen, um ihn zu behalten",
+          "title": "Benutzerdefinierte Header",
+          "valuePlaceholder": "Headerwert"
+        },
         "defaultServerName": "Mein MCP-Server",
         "discoveredTools_one": "{{formatted}} Aktion gefunden",
         "discoveredTools_other": "{{formatted}} Aktionen gefunden",
         "errors": {
           "apiKeyRequired": "API-Schlüssel ist erforderlich",
+          "headerDuplicate": "Jeder Headername darf nur einmal verwendet werden",
+          "headerNameInvalid": "Headernamen dürfen nur Buchstaben, Ziffern sowie - _ . enthalten, keine Leerzeichen oder Doppelpunkte",
+          "headerNameRequired": "Gib einen Namen für den Header ein",
+          "headerReserved": "Der Header {{name}} wird von der konfigurierten Authentifizierung gesetzt und kann nicht überschrieben werden",
+          "headerValueControl": "Headerwerte dürfen keine Zeilenumbrüche oder anderen Steuerzeichen enthalten",
+          "headerValueRequired": "Gib einen Wert für den Header ein",
           "invalidUrl": "Gib eine gültige URL ein",
           "nameRequired": "Servername ist erforderlich",
           "oauthFailed": "OAuth-Anmeldung fehlgeschlagen oder abgebrochen",

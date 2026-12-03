@@ -5384,11 +5384,27 @@
           "bearer": "令牌",
           "password": "密码"
         },
+        "customHeaders": {
+          "add": "添加请求头",
+          "description": "随每个请求发送额外的请求头。值将加密存储，且不会再次显示。",
+          "headerName": "请求头名称",
+          "headerValue": "请求头值",
+          "remove": "删除请求头",
+          "savedValuePlaceholder": "已保存 — 留空即保留",
+          "title": "自定义请求头",
+          "valuePlaceholder": "请求头值"
+        },
         "defaultServerName": "我的 MCP 服务器",
         "discoveredTools_one": "发现 {{formatted}} 个操作",
         "discoveredTools_other": "发现 {{formatted}} 个操作",
         "errors": {
           "apiKeyRequired": "API 密钥为必填项",
+          "headerDuplicate": "每个请求头名称只能使用一次",
+          "headerNameInvalid": "请求头名称只能使用字母、数字和 - _ .，不能包含空格或冒号",
+          "headerNameRequired": "请输入请求头名称",
+          "headerReserved": "{{name}} 请求头由已配置的认证设置，无法覆盖",
+          "headerValueControl": "请求头值不能包含换行或其他控制字符",
+          "headerValueRequired": "请输入请求头的值",
           "invalidUrl": "输入有效的 URL",
           "nameRequired": "服务器名称为必填项",
           "oauthFailed": "OAuth 登录失败或已取消",

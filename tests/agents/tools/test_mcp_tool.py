@@ -140,6 +140,76 @@ class TestMCPToolInit:
         })
         assert tool.custom_headers == {"X-Custom": "val"}
 
+    def test_sealed_custom_headers_are_decrypted_for_this_owner(self):
+        from docsgpt.security.encryption import encrypt_json
+        from docsgpt.agents.tools.mcp_tool import MCPTool
+
+        blob = encrypt_json({"X-Workspace-Key": "workspace-secret"}, "user1")
+        with patch.object(MCPTool, "_setup_client"):
+            tool = MCPTool(
+                {
+                    "server_url": "https://mcp.example.com",
+                    "auth_type": "none",
+                    "encrypted_headers": blob,
+                },
+                user_id="user1",
+            )
+        assert tool.custom_headers == {"X-Workspace-Key": "workspace-secret"}
+
+    def test_sealed_headers_for_another_owner_raise(self):
+        from docsgpt.security.encryption import encrypt_json
+        from docsgpt.agents.tools.mcp_tool import MCPTool
+        from docsgpt.security.encryption import CredentialDecryptionError
+
+        blob = encrypt_json({"X-Workspace-Key": "workspace-secret"}, "user1")
+        with patch.object(MCPTool, "_setup_client"):
+            with pytest.raises(CredentialDecryptionError):
+                MCPTool(
+                    {
+                        "server_url": "https://mcp.example.com",
+                        "auth_type": "none",
+                        "encrypted_headers": blob,
+                    },
+                    user_id="someone-else",
+                )
+
+    def test_plain_headers_and_sealed_headers_merge_with_sealed_first(self):
+        from docsgpt.security.encryption import encrypt_json
+        from docsgpt.agents.tools.mcp_tool import MCPTool
+
+        blob = encrypt_json({"X-Team": "sealed"}, "user1")
+        with patch.object(MCPTool, "_setup_client"):
+            tool = MCPTool(
+                {
+                    "server_url": "https://mcp.example.com",
+                    "auth_type": "none",
+                    "headers": {"X-Plain": "p"},
+                    "encrypted_headers": blob,
+                },
+                user_id="user1",
+            )
+        # Sealed headers are applied first; a same-named plain header can't win.
+        assert tool.custom_headers == {"X-Team": "sealed", "X-Plain": "p"}
+
+    def test_the_cache_key_distinguishes_different_sealed_headers(self):
+        from docsgpt.security.encryption import encrypt_json
+        from docsgpt.agents.tools.mcp_tool import MCPTool
+
+        blob_a = encrypt_json({"X-Workspace-Key": "a"}, "user1")
+        blob_b = encrypt_json({"X-Workspace-Key": "b"}, "user1")
+        with patch.object(MCPTool, "_setup_client"):
+            tool_a = MCPTool(
+                {"server_url": "https://mcp.example.com", "auth_type": "none",
+                 "encrypted_headers": blob_a},
+                user_id="user1",
+            )
+            tool_b = MCPTool(
+                {"server_url": "https://mcp.example.com", "auth_type": "none",
+                 "encrypted_headers": blob_b},
+                user_id="user1",
+            )
+        assert tool_a._generate_cache_key() != tool_b._generate_cache_key()
+
     def test_rejects_metadata_ip(self, monkeypatch):
         from docsgpt.agents.tools.mcp_tool import MCPTool
         from docsgpt.security.safe_url import validate_user_base_url

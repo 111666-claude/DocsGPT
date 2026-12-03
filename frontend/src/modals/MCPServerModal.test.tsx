@@ -46,7 +46,7 @@ import MCPServerModal from './MCPServerModal';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-const server = {
+const server: Record<string, unknown> = {
   id: 'tool-1',
   displayName: 'Carrier Rates MCP',
   server_url: 'https://mcp.dana-tools.dev/sse',
@@ -502,5 +502,170 @@ describe('MCPServerModal', () => {
     for (const icon of icons) {
       expect(icon.getAttribute('class') ?? '').not.toMatch(/\bsize-/);
     }
+  });
+});
+
+describe('MCPServerModal custom headers', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    testMCPConnection.mockReset();
+    saveMCPServer.mockReset();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    document.body.innerHTML = '';
+  });
+
+  const renderModal = async (shown: typeof server) => {
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <MCPServerModal
+            modalState="ACTIVE"
+            setModalState={() => {}}
+            server={shown}
+            onServerSaved={() => {}}
+          />
+        </MemoryRouter>,
+      );
+    });
+  };
+
+  const text = () => document.body.textContent ?? '';
+  const button = (label: string) =>
+    Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((b) => b.textContent?.includes(label))!;
+  const typeInto = async (input: HTMLInputElement, value: string) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        'value',
+      )?.set?.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+
+  it('adds and removes a header row', async () => {
+    await renderModal(server);
+    expect(document.body.querySelectorAll('[data-testid="mcp-custom-headers"] input')).toHaveLength(0);
+    await act(async () =>
+      button('settings.tools.mcp.customHeaders.add').click(),
+    );
+    const inputs = () =>
+      Array.from(
+        document.body.querySelectorAll<HTMLInputElement>(
+          '[data-testid="mcp-custom-headers"] input',
+        ),
+      );
+    expect(inputs()).toHaveLength(2); // name + value
+    const removeButton = document.body.querySelector<HTMLButtonElement>(
+      '[aria-label="settings.tools.mcp.customHeaders.remove"]',
+    )!;
+    await act(async () => removeButton.click());
+    expect(inputs()).toHaveLength(0);
+  });
+
+  it('sends the header entries on a test and a save', async () => {
+    testMCPConnection.mockReturnValue(json({ success: true, tools: [] }));
+    saveMCPServer.mockReturnValue(json({ success: true, id: 'tool-1' }));
+    await renderModal(server);
+    await act(async () =>
+      button('settings.tools.mcp.customHeaders.add').click(),
+    );
+    const [nameInput, valueInput] = Array.from(
+      document.body.querySelectorAll<HTMLInputElement>(
+        '[data-testid="mcp-custom-headers"] input',
+      ),
+    );
+    await typeInto(nameInput, 'X-Workspace-Key');
+    await typeInto(valueInput, 'workspace-secret');
+
+    await act(async () =>
+      button('settings.tools.mcp.testConnection').click(),
+    );
+    const testPayload = testMCPConnection.mock.calls[0][0];
+    expect(testPayload.config.custom_headers).toEqual([
+      { name: 'X-Workspace-Key', value: 'workspace-secret' },
+    ]);
+
+    await act(async () => button('settings.tools.mcp.save').click());
+    const savePayload = saveMCPServer.mock.calls[0][0];
+    expect(savePayload.config.custom_headers).toEqual([
+      { name: 'X-Workspace-Key', value: 'workspace-secret' },
+    ]);
+  });
+
+  it('refuses a reserved Authorization header before testing', async () => {
+    testMCPConnection.mockReturnValue(json({ success: true, tools: [] }));
+    await renderModal(server);
+    await act(async () =>
+      button('settings.tools.mcp.customHeaders.add').click(),
+    );
+    const [nameInput] = Array.from(
+      document.body.querySelectorAll<HTMLInputElement>(
+        '[data-testid="mcp-custom-headers"] input',
+      ),
+    );
+    await typeInto(nameInput, 'Authorization');
+    const valueInput = document.body.querySelectorAll<HTMLInputElement>(
+      '[data-testid="mcp-custom-headers"] input',
+    )[1];
+    await typeInto(valueInput, 'Bearer attacker');
+    await act(async () =>
+      button('settings.tools.mcp.testConnection').click(),
+    );
+    expect(testMCPConnection).not.toHaveBeenCalled();
+    expect(text()).toContain('settings.tools.mcp.errors.headerReserved');
+  });
+
+  it('refuses a value with a control character', async () => {
+    testMCPConnection.mockReturnValue(json({ success: true, tools: [] }));
+    await renderModal(server);
+    await act(async () =>
+      button('settings.tools.mcp.customHeaders.add').click(),
+    );
+    const [nameInput, valueInput] = Array.from(
+      document.body.querySelectorAll<HTMLInputElement>(
+        '[data-testid="mcp-custom-headers"] input',
+      ),
+    );
+    await typeInto(nameInput, 'X-Team');
+    // A raw newline would be stripped by the DOM input setter; use another
+    // control character the field keeps, which the same regex rejects.
+    await typeInto(valueInput, 'a\u0001b');
+    await act(async () =>
+      button('settings.tools.mcp.testConnection').click(),
+    );
+    expect(testMCPConnection).not.toHaveBeenCalled();
+    expect(text()).toContain('settings.tools.mcp.errors.headerValueControl');
+  });
+
+  it('reopens with masked names and keeps a saved value when left blank', async () => {
+    testMCPConnection.mockReturnValue(json({ success: true, tools: [] }));
+    await renderModal({
+      ...server,
+      custom_headers: [{ name: 'X-Workspace-Key', has_value: true }],
+    });
+    const valueInput = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="mcp-custom-headers"] input[type="password"]',
+    )!;
+    expect(valueInput.value).toBe('');
+    expect(valueInput.placeholder).toBe(
+      'settings.tools.mcp.customHeaders.savedValuePlaceholder',
+    );
+    await act(async () =>
+      button('settings.tools.mcp.testConnection').click(),
+    );
+    expect(testMCPConnection.mock.calls[0][0].config.custom_headers).toEqual([
+      { name: 'X-Workspace-Key', value: '', has_value: true },
+    ]);
   });
 });

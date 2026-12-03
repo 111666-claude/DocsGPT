@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSelector } from 'react-redux';
+import { Plus, Trash2 } from 'lucide-react';
 
 import { baseURL } from '../api/client';
 import connectorsService from '../api/services/connectorsService';
@@ -9,6 +10,7 @@ import { Alert, AlertAction, AlertDescription } from '../components/ui/alert';
 import { Collapsible, CollapsibleTrigger } from '../components/ui/collapsible';
 import { Button } from '../components/ui/button';
 import { Card } from '../components/ui/card';
+import { IconButton } from '../components/ui/icon-button';
 import { Input } from '../components/ui/input';
 import { FormField } from '../components/ui/form-field';
 import { Label } from '../components/ui/label';
@@ -101,6 +103,68 @@ const SECRET_FIELDS: Record<string, { field: string; nameKey: string }> = {
   basic: { field: 'password', nameKey: 'password' },
 };
 
+/**
+ * One custom-header row in the form. `hasValue` says a sealed value backs a
+ * masked field the user left blank; the value itself is never loaded.
+ */
+type HeaderRow = {
+  id: string;
+  name: string;
+  value: string;
+  hasValue: boolean;
+};
+
+let headerRowSeq = 0;
+const newHeaderRow = (): HeaderRow => ({
+  id: `header-${++headerRowSeq}`,
+  name: '',
+  value: '',
+  hasValue: false,
+});
+
+// Header names the backend reserves for the configured auth or the transport.
+// Kept in step with docsgpt/security/mcp_headers.py (compared lower-cased).
+const RESERVED_HEADER_NAMES = new Set([
+  'authorization',
+  'proxy-authorization',
+  'host',
+  'content-type',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+  'te',
+  'trailer',
+  'upgrade',
+]);
+const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+// Deliberately matches control characters (incl. NUL/newline): the rule is to
+// reject them in a header value, so the lint's ban on the pattern is off here.
+// eslint-disable-next-line no-control-regex
+const HEADER_VALUE_CONTROL = /[\u0000-\u001f\u007f]/;
+
+/** Build the header rows the form shows from a server's masked config. */
+function headerRowsFromServer(
+  server: MCPServerModalProps['server'],
+): HeaderRow[] {
+  const entries = (server?.custom_headers ?? []) as Array<{
+    name?: unknown;
+    has_value?: unknown;
+  }>;
+  if (!Array.isArray(entries)) return [];
+  return entries
+    .filter(
+      (entry): entry is { name: string; has_value?: boolean } =>
+        typeof entry?.name === 'string',
+    )
+    .map((entry) => ({
+      id: `header-${++headerRowSeq}`,
+      name: entry.name,
+      value: '',
+      hasValue: entry.has_value === true,
+    }));
+}
+
 export default function MCPServerModal({
   modalState,
   setModalState,
@@ -177,6 +241,30 @@ export default function MCPServerModal({
   const advancedId = useId();
   // A timeout error opens the section so the message is never hidden.
   const advancedOpen = showAdvanced || !!errors.timeout;
+  // Custom request headers (e.g. X-Workspace-Key). Values are write-only: a
+  // reopened server shows the names with a masked, empty value field.
+  const [headerRows, setHeaderRows] = useState<HeaderRow[]>(() =>
+    headerRowsFromServer(server),
+  );
+
+  const updateHeaderRow = (
+    id: string,
+    patch: Partial<Omit<HeaderRow, 'id'>>,
+  ) => {
+    setHeaderRows((rows) =>
+      rows.map((row) => (row.id === id ? { ...row, ...patch } : row)),
+    );
+    setErrors((prev) => ({ ...prev, customHeaders: '' }));
+    setTestResult(null);
+  };
+
+  const addHeaderRow = () => setHeaderRows((rows) => [...rows, newHeaderRow()]);
+
+  const removeHeaderRow = (id: string) => {
+    setHeaderRows((rows) => rows.filter((row) => row.id !== id));
+    setErrors((prev) => ({ ...prev, customHeaders: '' }));
+    setTestResult(null);
+  };
 
   // A tool shared with the caller (an editor reconnecting the owner's
   // server): its saved secrets stay hidden and a new entry replaces them.
@@ -221,6 +309,7 @@ export default function MCPServerModal({
       setSaveActive(false);
       setTeamSignIn('member');
       setPersonalFirst(false);
+      setHeaderRows(headerRowsFromServer(server));
     }
   }, [modalState, server]);
 
@@ -247,6 +336,7 @@ export default function MCPServerModal({
     setTesting(false);
     setTeamSignIn('member');
     setPersonalFirst(false);
+    setHeaderRows([]);
   };
 
   // A sign-in for one choice is never saved under the other.
@@ -321,6 +411,58 @@ export default function MCPServerModal({
     if (authFieldChecks[formData.auth_type])
       authFieldChecks[formData.auth_type]();
 
+    // Custom header rows: a filled name needs a value, names must be RFC
+    // tokens, values can't carry control characters, and reserved / duplicate
+    // names (checked case-insensitively) are refused before the request.
+    const reserved = new Set(RESERVED_HEADER_NAMES);
+    if (formData.auth_type === 'api_key')
+      reserved.add((formData.header_name || 'X-API-Key').trim().toLowerCase());
+    const seenHeaderNames = new Set<string>();
+    for (const row of headerRows) {
+      const name = row.name.trim();
+      const value = row.value;
+      if (!name && !value && !row.hasValue) continue; // a blank, unused row
+      if (!name) {
+        newErrors.customHeaders = t(
+          'settings.tools.mcp.errors.headerNameRequired',
+        );
+        break;
+      }
+      const lowered = name.toLowerCase();
+      if (!HEADER_NAME_PATTERN.test(name)) {
+        newErrors.customHeaders = t(
+          'settings.tools.mcp.errors.headerNameInvalid',
+        );
+        break;
+      }
+      if (reserved.has(lowered)) {
+        newErrors.customHeaders = t(
+          'settings.tools.mcp.errors.headerReserved',
+          { name },
+        );
+        break;
+      }
+      if (seenHeaderNames.has(lowered)) {
+        newErrors.customHeaders = t(
+          'settings.tools.mcp.errors.headerDuplicate',
+        );
+        break;
+      }
+      seenHeaderNames.add(lowered);
+      if (!value && !row.hasValue) {
+        newErrors.customHeaders = t(
+          'settings.tools.mcp.errors.headerValueRequired',
+        );
+        break;
+      }
+      if (value && HEADER_VALUE_CONTROL.test(value)) {
+        newErrors.customHeaders = t(
+          'settings.tools.mcp.errors.headerValueControl',
+        );
+        break;
+      }
+    }
+
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
   };
@@ -338,6 +480,15 @@ export default function MCPServerModal({
       server_url: formData.server_url.trim(),
       auth_type: formData.auth_type,
       timeout: formData.timeout === '' ? 30 : formData.timeout,
+      // Only rows with a name are sent. A masked field left blank keeps its
+      // stored value through `has_value`; a new value replaces it.
+      custom_headers: headerRows
+        .filter((row) => row.name.trim())
+        .map((row) => ({
+          name: row.name.trim(),
+          value: row.value,
+          ...(row.hasValue ? { has_value: true } : {}),
+        })),
     };
 
     if (formData.auth_type === 'api_key') {
@@ -550,6 +701,74 @@ export default function MCPServerModal({
           }
         : null;
   const shownResult = oauthNotice ?? testResult;
+
+  const renderCustomHeaders = () => (
+    <div className="flex flex-col gap-3" data-testid="mcp-custom-headers">
+      <SectionHeader
+        as="h3"
+        size="xs"
+        title={t('settings.tools.mcp.customHeaders.title')}
+        description={t('settings.tools.mcp.customHeaders.description')}
+      />
+      {headerRows.map((row) => (
+        <div key={row.id} className="flex items-start gap-2">
+          <Input
+            type="text"
+            className="flex-1"
+            aria-label={t('settings.tools.mcp.customHeaders.headerName')}
+            placeholder="X-Workspace-Key"
+            value={row.name}
+            disabled={oauthOwnerOnly}
+            onChange={(e) => updateHeaderRow(row.id, { name: e.target.value })}
+          />
+          <Input
+            type="password"
+            autoComplete="off"
+            className="flex-1"
+            aria-label={t('settings.tools.mcp.customHeaders.headerValue')}
+            placeholder={
+              row.hasValue
+                ? t('settings.tools.mcp.customHeaders.savedValuePlaceholder')
+                : t('settings.tools.mcp.customHeaders.valuePlaceholder')
+            }
+            value={row.value}
+            disabled={oauthOwnerOnly}
+            onChange={(e) =>
+              updateHeaderRow(row.id, {
+                value: e.target.value,
+                hasValue: false,
+              })
+            }
+          />
+          <IconButton
+            label={t('settings.tools.mcp.customHeaders.remove')}
+            icon={Trash2}
+            variant="outline"
+            disabled={oauthOwnerOnly}
+            onClick={() => removeHeaderRow(row.id)}
+          />
+        </div>
+      ))}
+      {errors.customHeaders ? (
+        <p className="text-destructive text-sm" role="alert">
+          {errors.customHeaders}
+        </p>
+      ) : null}
+      <div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          shape="pill"
+          disabled={oauthOwnerOnly}
+          onClick={addHeaderRow}
+        >
+          <Plus className="size-4" aria-hidden="true" />
+          {t('settings.tools.mcp.customHeaders.add')}
+        </Button>
+      </div>
+    </div>
+  );
 
   const renderAuthFields = () => {
     switch (formData.auth_type) {
@@ -816,6 +1035,8 @@ export default function MCPServerModal({
         </FormField>
 
         {renderAuthFields()}
+
+        {!oauthOwnerOnly && renderCustomHeaders()}
 
         {asksWhoSignsIn &&
           (isTeamAdmin ? (
