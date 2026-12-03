@@ -18,6 +18,7 @@ import {
   TooltipTrigger,
 } from '../components/ui/tooltip';
 import { useDarkTheme } from '../hooks';
+import ChartBlock from './ChartBlock';
 import classes from './ConversationBubble.module.css';
 import {
   answerSyntaxPlugins,
@@ -164,10 +165,28 @@ export default function MarkdownAnswer({
       );
     };
 
+    const baseCode = markdownCode({ surface: 'answer', isDarkTheme });
+    const BaseCode = baseCode.code;
+
     return {
       ...markdownHeadings,
       ...markdownTables,
-      ...markdownCode({ surface: 'answer', isDarkTheme }),
+      ...baseCode,
+      code(props) {
+        // A `chart` fence is a restricted chart spec, drawn as an interactive
+        // chart once the answer is complete; while it streams (and for every
+        // other language) it is an ordinary code block.
+        const { children, className } = props;
+        const language = /language-(\w+)/.exec(className || '')?.[1];
+        if (language === 'chart' && !isStreaming) {
+          return <ChartBlock source={String(children).replace(/\n$/, '')} />;
+        }
+        return typeof BaseCode === 'function' ? (
+          <BaseCode {...props} />
+        ) : (
+          <code {...props} />
+        );
+      },
       a({ href, children }) {
         // A generated file is already on the turn as a download
         // chip, but the model links it with a `sandbox:`/`artifact:`
@@ -268,6 +287,7 @@ export default function MarkdownAnswer({
   }, [
     t,
     isDarkTheme,
+    isStreaming,
     artifacts,
     turnArtifacts,
     onOpenArtifact,

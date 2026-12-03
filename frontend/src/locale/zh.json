@@ -1362,6 +1362,23 @@
     }
   },
   "cancel": "取消",
+  "chart": {
+    "download": "下载",
+    "errors": {
+      "badLabels": "\"labels\" 必须是短文本标签列表",
+      "badTitle": "\"title\" 必须是短文本",
+      "badType": "\"type\" 必须是 \"bar\" 或 \"line\"",
+      "badUnit": "\"unit\" 必须是短文本",
+      "badValues": "\"values\" 必须是有限数值列表",
+      "invalidJson": "不是有效的 JSON",
+      "lengthMismatch": "\"labels\" 和 \"values\" 的条目数量必须相同",
+      "notObject": "必须是一个 JSON 对象",
+      "tooManyPoints": "数据点过多（最多 24 个）",
+      "unknownField": "未知字段 \"{{field}}\""
+    },
+    "invalidSpec": "无法渲染此图表规格：{{reason}}",
+    "title": "图表"
+  },
   "chat": "聊天",
   "chats": "聊天",
   "close": "关闭",

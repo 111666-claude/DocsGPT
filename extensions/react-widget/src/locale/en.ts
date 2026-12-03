@@ -82,6 +82,24 @@ export const en = {
   copyCode: 'Copy code',
   // Hidden text read after an answer link (screen readers only).
   opensInNewTab: 'Opens in a new tab',
+  // Chart frame title when the chart spec has none. One word.
+  chartTitle: 'Chart',
+  // Icon button on a chart (screen readers and tooltip): download it as a PNG.
+  chartDownload: 'Download chart as PNG',
+  // Note under a chart spec the widget could not render; {reason} says why.
+  chartInvalid: 'This chart could not be rendered: {reason}',
+  // Chart-spec error reasons, after chartInvalid. Short lowercase phrases.
+  chartErrorInvalidJson: 'the spec is not valid JSON',
+  chartErrorNotObject: 'the spec must be a JSON object',
+  chartErrorUnknownField: 'unknown field "{field}"',
+  chartErrorBadType: '"type" must be "bar" or "line"',
+  chartErrorBadTitle: '"title" must be a short text',
+  chartErrorBadUnit: '"unit" must be a short text',
+  chartErrorBadLabels: '"labels" must be a list of short text labels',
+  chartErrorBadValues: '"values" must be a list of finite numbers',
+  chartErrorLengthMismatch:
+    '"labels" and "values" must have the same number of entries',
+  chartErrorTooManyPoints: 'too many data points (24 at most)',
   // The copy button's label for a moment after copying.
   copied: 'Copied',
   // Thumbs-up icon button under an answer (screen readers).

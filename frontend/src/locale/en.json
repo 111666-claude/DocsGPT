@@ -1385,6 +1385,23 @@
     }
   },
   "cancel": "Cancel",
+  "chart": {
+    "download": "Download",
+    "errors": {
+      "badLabels": "\"labels\" must be a list of short text labels",
+      "badTitle": "\"title\" must be a short text",
+      "badType": "\"type\" must be \"bar\" or \"line\"",
+      "badUnit": "\"unit\" must be a short text",
+      "badValues": "\"values\" must be a list of finite numbers",
+      "invalidJson": "it is not valid JSON",
+      "lengthMismatch": "\"labels\" and \"values\" must have the same number of entries",
+      "notObject": "it must be a JSON object",
+      "tooManyPoints": "it has too many data points (24 at most)",
+      "unknownField": "unknown field \"{{field}}\""
+    },
+    "invalidSpec": "This chart spec cannot be rendered: {{reason}}",
+    "title": "Chart"
+  },
   "chat": "Chat",
   "chats": "Chats",
   "close": "Close",

@@ -1362,6 +1362,23 @@
     }
   },
   "cancel": "取消",
+  "chart": {
+    "download": "下載",
+    "errors": {
+      "badLabels": "\"labels\" 必須是短文字標籤清單",
+      "badTitle": "\"title\" 必須是短文字",
+      "badType": "\"type\" 必須是 \"bar\" 或 \"line\"",
+      "badUnit": "\"unit\" 必須是短文字",
+      "badValues": "\"values\" 必須是有限數值清單",
+      "invalidJson": "不是有效的 JSON",
+      "lengthMismatch": "\"labels\" 和 \"values\" 的項目數量必須相同",
+      "notObject": "必須是一個 JSON 物件",
+      "tooManyPoints": "資料點過多（最多 24 個）",
+      "unknownField": "未知欄位 \"{{field}}\""
+    },
+    "invalidSpec": "無法繪製此圖表規格：{{reason}}",
+    "title": "圖表"
+  },
   "chat": "對話",
   "chats": "對話",
   "close": "關閉",

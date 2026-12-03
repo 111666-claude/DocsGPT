@@ -1,5 +1,6 @@
 import MarkdownIt from 'markdown-it';
 import { highlight } from './prism';
+import { parseChartSpec, type ChartSpecError } from './chartSpec';
 import { interpolate } from '../locale/index';
 
 type Markdown = ReturnType<typeof MarkdownIt>;
@@ -17,6 +18,18 @@ export type AnswerEnv = {
   copyCodeLabel?: string;
   /** Id of the hidden "opens in a new tab" text that links point at. */
   newTabHintId?: string;
+  /**
+   * Note over a chart spec that failed validation; `{reason}` is filled from
+   * `chartErrorReasons`. Unset falls back to English.
+   */
+  chartInvalidLabel?: string;
+  /** The chart-spec error reasons, by code; `{field}` is the bad key. */
+  chartErrorReasons?: Record<string, string>;
+  /**
+   * While the answer streams, a `chart` fence is drawn as plain code: its
+   * spec is still arriving and would flash a validation error.
+   */
+  streaming?: boolean;
 };
 
 const CITATION = /\[(\d+(?:\s*,\s*\d+)*)\]/g;
@@ -147,10 +160,7 @@ const createMarkdown = () => {
 
   // The app's CodeFrame: a header with the language and a copy button over
   // the code, which keeps its lines and scrolls sideways.
-  md.renderer.rules.fence = (tokens, idx, _options, env) => {
-    const token = tokens[idx];
-    const language = token.info.trim().split(/\s+/)[0].toLowerCase();
-    const code = token.content.replace(/\n$/, '');
+  const codeFrame = (language: string, code: string, env: unknown): string => {
     const body = (language ? highlight(code, language) : null) ?? escape(code);
     // A language name, not prose, so 'text' stays untranslated.
     const label = language ? escape(language) : 'text';
@@ -164,6 +174,49 @@ const createMarkdown = () => {
       `<pre class="dgpt-code-body"><code>${body}</code></pre>` +
       '</div>'
     );
+  };
+
+  // The reason a chart spec was rejected, translated when the env carries
+  // the strings; `{field}` names the offending key.
+  const chartErrorReason = (reason: ChartSpecError, env: unknown): string => {
+    const template =
+      (env as AnswerEnv | undefined)?.chartErrorReasons?.[reason.code] ??
+      reason.code;
+    return interpolate(template, { field: reason.field ?? '' });
+  };
+
+  // A `chart` fence: a placeholder the React side replaces with the
+  // interactive chart when the spec validates, or the raw code with the
+  // reason when it does not. The placeholder carries the validated spec
+  // re-serialised — never the fence's raw text — and the React side
+  // validates it again before drawing.
+  const chartFence = (code: string, env: unknown): string => {
+    const answerEnv = env as AnswerEnv | undefined;
+    if (answerEnv?.streaming) return codeFrame('chart', code, env);
+    const parsed = parseChartSpec(code);
+    if (parsed.ok) {
+      const spec = escape(JSON.stringify(parsed.spec));
+      return `<div class="dgpt-chart" data-chart-spec="${spec}"></div>`;
+    }
+    const label = escape(
+      interpolate(
+        answerEnv?.chartInvalidLabel ??
+          'This chart could not be rendered: {reason}',
+        { reason: chartErrorReason(parsed.reason, env) },
+      ),
+    );
+    return (
+      codeFrame('chart', code, env) +
+      `<p class="dgpt-chart-error" role="alert">${label}</p>`
+    );
+  };
+
+  md.renderer.rules.fence = (tokens, idx, _options, env) => {
+    const token = tokens[idx];
+    const language = token.info.trim().split(/\s+/)[0].toLowerCase();
+    const code = token.content.replace(/\n$/, '');
+    if (language === 'chart') return chartFence(code, env);
+    return codeFrame(language, code, env);
   };
   md.renderer.rules.code_block = md.renderer.rules.fence;
 

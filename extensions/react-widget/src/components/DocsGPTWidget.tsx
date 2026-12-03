@@ -1,4 +1,5 @@
 import React, { useRef } from 'react';
+import { createPortal } from 'react-dom';
 import DOMPurify from 'dompurify';
 import styled, { keyframes, css, ThemeProvider } from 'styled-components';
 import {
@@ -34,6 +35,7 @@ import { SIDEBAR_WIDTH_VAR, useSidebarResize } from '../hooks/useSidebarResize';
 import { useVisualViewportBounds } from '../hooks/useVisualViewportBounds';
 import { isTouchPrimary, isWebSource, sourceLabel } from '../utils/helper';
 import { renderAnswer } from '../utils/markdown';
+import { parseChartSpec, type ChartSpec } from '../utils/chartSpec';
 import {
   conversationTitle,
   createConversationStore,
@@ -66,6 +68,7 @@ import {
   VoiceWaveform,
 } from './ComposerControls';
 import { AgentAvatar, PoweredBy } from './Branding';
+import ChartBlock from './ChartBlock';
 import { HistoryView } from './HistoryView';
 import { IconButton } from './IconButton';
 import {
@@ -1136,6 +1139,22 @@ const Markdown = styled.div`
     white-space: inherit;
   }
 
+  /* The note under a chart spec that failed validation. */
+  .dgpt-chart-error {
+    margin: 4px 0 0;
+    color: ${(props) => props.theme.destructive};
+    font-size: 12px;
+  }
+
+  /* The placeholder the ChartBlock portal mounts into. */
+  .dgpt-chart {
+    min-width: 0;
+  }
+
+  .dgpt-chart:empty {
+    display: none;
+  }
+
   .token.comment,
   .token.prolog,
   .token.cdata {
@@ -1768,6 +1787,7 @@ const AnswerMarkdown = React.memo(function AnswerMarkdown({
   response,
   sourceCount,
   turn,
+  streaming,
   openSourceLabel,
   copyCodeLabel,
   newTabLabel,
@@ -1776,6 +1796,8 @@ const AnswerMarkdown = React.memo(function AnswerMarkdown({
   response: string;
   sourceCount: number;
   turn: number;
+  /** True while this answer's tokens are still arriving. */
+  streaming: boolean;
   openSourceLabel: string;
   copyCodeLabel: string;
   newTabLabel: string;
@@ -1784,6 +1806,7 @@ const AnswerMarkdown = React.memo(function AnswerMarkdown({
     event: React.MouseEvent<HTMLDivElement>,
   ) => void;
 }) {
+  const { t } = useMessages();
   // Answer links open a new tab; the hidden hint says so to screen readers
   // without landing in copied text.
   const newTabHintId = React.useId();
@@ -1795,19 +1818,75 @@ const AnswerMarkdown = React.memo(function AnswerMarkdown({
           openSourceLabel,
           copyCodeLabel,
           newTabHintId,
+          streaming,
+          chartInvalidLabel: t('chartInvalid'),
+          chartErrorReasons: {
+            invalidJson: t('chartErrorInvalidJson'),
+            notObject: t('chartErrorNotObject'),
+            unknownField: t('chartErrorUnknownField'),
+            badType: t('chartErrorBadType'),
+            badTitle: t('chartErrorBadTitle'),
+            badUnit: t('chartErrorBadUnit'),
+            badLabels: t('chartErrorBadLabels'),
+            badValues: t('chartErrorBadValues'),
+            lengthMismatch: t('chartErrorLengthMismatch'),
+            tooManyPoints: t('chartErrorTooManyPoints'),
+          },
         }),
         { ADD_ATTR: ['target'] },
       ),
-    [response, sourceCount, openSourceLabel, copyCodeLabel, newTabHintId],
+    [
+      response,
+      sourceCount,
+      openSourceLabel,
+      copyCodeLabel,
+      newTabHintId,
+      streaming,
+      t,
+    ],
   );
+
+  // A valid chart fence is a placeholder in the sanitised HTML; mount the
+  // interactive chart into it with a portal. The spec is validated again
+  // here: the attribute is inert text, but the chart only ever draws a spec
+  // that passes validation.
+  const markdownRef = React.useRef<HTMLDivElement>(null);
+  const [charts, setCharts] = React.useState<
+    { node: Element; spec: ChartSpec }[]
+  >([]);
+  React.useEffect(() => {
+    const host = markdownRef.current;
+    if (!host) return;
+    const found: { node: Element; spec: ChartSpec }[] = [];
+    for (const node of host.querySelectorAll('.dgpt-chart[data-chart-spec]')) {
+      const source = node.getAttribute('data-chart-spec') ?? '';
+      const parsed = parseChartSpec(source);
+      if (parsed.ok) found.push({ node, spec: parsed.spec });
+    }
+    setCharts((current) =>
+      current.length === found.length &&
+      current.every(
+        (entry, i) =>
+          entry.node === found[i].node &&
+          JSON.stringify(entry.spec) === JSON.stringify(found[i].spec),
+      )
+        ? current
+        : found,
+    );
+  }, [html]);
+
   return (
     <>
       <Markdown
+        ref={markdownRef}
         onClick={(event) => onAnswerClick(turn, event)}
         onMouseOver={alignCiteTooltip}
         onFocus={alignCiteTooltip}
         dangerouslySetInnerHTML={{ __html: html }}
       />
+      {charts.map(({ node, spec }, index) =>
+        createPortal(<ChartBlock spec={spec} />, node, `chart-${index}`),
+      )}
       {html.includes('<a ') && (
         <span id={newTabHintId} hidden>
           {newTabLabel}
@@ -3430,6 +3509,10 @@ export const WidgetCore = ({
                                 response={query.response}
                                 sourceCount={sources.length}
                                 turn={index}
+                                streaming={
+                                  status === 'loading' &&
+                                  index === queries.length - 1
+                                }
                                 openSourceLabel={t('openSource')}
                                 copyCodeLabel={t('copyCode')}
                                 newTabLabel={t('opensInNewTab')}
