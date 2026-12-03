@@ -519,6 +519,14 @@ def _start_sync(user_id: str, row: dict, sync: dict, *, actor: str | None = None
         except ValueError as err:
             return (str(err), 400)
         name = name or linear.selection_name(items)
+    elif definition.sync_ingestor == "granola":
+        from docsgpt.connectors import granola
+
+        try:
+            items = granola.normalize_selection(items)
+        except ValueError as err:
+            return (str(err), 400)
+        name = name or granola.selection_name(items)
     name = name or definition.name
     # Validate before claiming the idempotency key: a rejected request must
     # leave the key free for the corrected retry.
@@ -540,8 +548,8 @@ def _start_sync(user_id: str, row: dict, sync: dict, *, actor: str | None = None
             "config": source_config,
         }
     else:
-        if definition.sync_ingestor == "linear":
-            # The teams and projects picked, read with the connection's MCP sign-in.
+        if definition.sync_ingestor in ("linear", "granola"):
+            # What to sync, read with the connection's MCP sign-in.
             source_data = items
         else:
             fields = {f.key for f in definition.setup_fields}

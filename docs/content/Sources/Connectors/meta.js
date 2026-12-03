@@ -9,6 +9,7 @@ export default {
     'confluence',
     'github',
     'linear',
+    'granola',
     's3',
   ],
 };

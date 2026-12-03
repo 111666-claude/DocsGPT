@@ -2846,7 +2846,7 @@ def sync(
 
 
 # Remote loaders that can only read with a connection (no public fallback).
-_CONNECTION_ONLY_LOADERS = frozenset({"linear"})
+_CONNECTION_ONLY_LOADERS = frozenset({"linear", "granola"})
 
 
 def _scheduled_sync_key(task: Any, doc_id: str) -> str:
@@ -3050,8 +3050,8 @@ def sync_worker(self, frequency):
             sync_counts["sync_skipped"] += 1
             continue
         if source_type in _CONNECTION_ONLY_LOADERS and not doc.get("connection_id"):
-            # Linear is read only with a connection's sign-in; its
-            # connection was removed and the content kept.
+            # Linear and Granola are read only with a connection's sign-in;
+            # the connection was removed and the content kept.
             sync_counts["sync_skipped"] += 1
             continue
 

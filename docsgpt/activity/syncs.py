@@ -44,7 +44,7 @@ _cached: Optional[Tuple[float, Dict[str, Tuple[datetime, timedelta]]]] = None
 
 #: Remote loaders that can only read with a connection; mirrors
 #: ``docsgpt.worker._CONNECTION_ONLY_LOADERS`` (a test keeps them equal).
-CONNECTION_ONLY_LOADERS = frozenset({"linear"})
+CONNECTION_ONLY_LOADERS = frozenset({"linear", "granola"})
 
 
 def _load_entry(name: str) -> Any:

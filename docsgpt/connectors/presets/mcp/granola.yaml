@@ -1,0 +1,11 @@
+key: mcp:granola
+name: Granola
+description: Sync meeting notes into Knowledge, and let agents search and read your meetings.
+icon: granola
+category: knowledge
+mcp_url: https://mcp.granola.ai/mcp
+auth_kind: mcp_oauth
+capabilities: [sync, read]
+sync_ingestor: granola
+default_actions: [search_meetings, list_meetings, get_meetings, list_meeting_folders, get_account_info]
+docs_url: https://docs.granola.ai/help-center/sharing/integrations/mcp

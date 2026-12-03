@@ -1,0 +1,28 @@
+---
+title: Granola Connector
+sidebarTitle: 🔗 Granola
+description: Sign in to Granola once to give agents Granola's read tools and sync meeting notes into Knowledge.
+lastUpdated: 2026-12-03
+---
+
+# Granola Connector
+
+One Granola sign-in gives agents Granola's read tools and can sync your meetings into Knowledge. Granola is an MCP preset: DocsGPT signs in to Granola's own MCP server, so it needs no server settings and nobody registers a Granola OAuth app.
+
+<Callout type="info">
+Members connect this service from **Settings > Connectors**. See [Connectors](/Sources/Connectors) for details.
+</Callout>
+
+## Connect
+
+In **Settings > Connectors**, pick **Granola** and sign in with your Granola account. Tokens are renewed automatically. If renewing fails, the connection is marked **Reconnect needed** and its sources pause until you sign in again.
+
+The connection's tools are read-only by default: agents can search and read your meetings, not change them.
+
+## Sync into Knowledge
+
+After signing in, turn on **Sync into Knowledge**, or leave it off to keep only the tools. A connection's page adds the sync later with **Sync content**.
+
+Each meeting becomes one document with its title, date, attendees, notes and a link back to the meeting in Granola, so answers cite the meeting. A sync reads every meeting you can read in Granola, up to 500 meetings, paged 50 at a time. Re-syncing updates the meetings that changed instead of adding copies: a meeting's document keys on its Granola id, so an edited meeting is re-embedded in place and a deleted one is removed.
+
+Transcripts stay out of the sync unless the source's stored selection turns on `include_transcripts`; Granola gates transcripts on a paid plan, and a meeting whose transcript cannot be read keeps its notes.
