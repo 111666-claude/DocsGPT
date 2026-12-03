@@ -26,6 +26,7 @@ from docsgpt.agents.tools import ask_user
 from docsgpt.agents.tools.report_cannot_complete import add_report_cannot_complete_tool
 from docsgpt.agents.tools.view_image import add_view_image_tool
 from docsgpt.agents.approval_recheck import approved_call_refusal
+from docsgpt.agents.approval_window import APPROVAL_EXPIRED_REASON, approval_expired
 from docsgpt.agents.tool_decisions import APPROVED, DENIED, record_tool_decision
 from docsgpt.agents.tool_executor import (
     ToolExecutor,
@@ -878,6 +879,14 @@ class BaseAgent(ABC):
 
             if ask_user.is_awaiting_answer(pending):
                 yield from self._resume_question_call(pending, answers.get(call_id, ""), messages)
+
+            elif action.get("decision") == "approved" and approval_expired(pending):
+                # The call's approval window closed before this approval landed:
+                # the saved call is stale (the tool and the world may have moved
+                # on for days), so it is refused without a database recheck and
+                # without running anything. A reconnect or a replayed resume
+                # reads the same saved deadline, so it can never revive the call.
+                yield from self._refuse_approved_call(pending, APPROVAL_EXPIRED_REASON, messages)
 
             elif action.get("decision") == "approved" and (
                 refusal := approved_call_refusal(self.tool_executor, tools_dict, pending)

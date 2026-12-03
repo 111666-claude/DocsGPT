@@ -242,3 +242,16 @@ class AgentSettings(SettingsGroup):
             "longer lists it. Open requests are never deleted."
         ),
     )
+
+    # In-chat tool approvals (the pause a streaming turn leaves in pending_tool_state).
+    TOOL_APPROVAL_TTL_SECONDS: int = Field(
+        default=30 * 60,
+        gt=0,
+        description=(
+            "How long a write tool call paused for an in-chat approval may wait before its approval window "
+            "closes. An approval at or past the deadline is refused with an explanatory result and the turn "
+            "carries on without running the call; reconnecting or replaying the resume cannot revive it. "
+            "Capped at 30 days regardless of this value. The pending-tool-state storage row has its own "
+            "housekeeping expiry, which is extended to cover this window."
+        ),
+    )

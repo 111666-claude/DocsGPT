@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from sqlalchemy import Connection
 
+from docsgpt.agents.approval_window import stamp_approval_window, ttl_seconds as approval_ttl_seconds
 from docsgpt.agents.tools.ask_user import AWAITING_ANSWER, is_awaiting_answer, question_payload
 from docsgpt.connectors.attribution import client_sources
 from docsgpt.storage.db.base_repository import looks_like_uuid
@@ -25,7 +26,8 @@ from docsgpt.storage.db.session import db_readonly, db_session
 
 logger = logging.getLogger(__name__)
 
-# TTL for pending states — auto-cleaned after this period
+# Default housekeeping TTL for pending states; the live value is the configurable
+# approval window (``TOOL_APPROVAL_TTL_SECONDS``), read via ``approval_ttl_seconds``.
 PENDING_STATE_TTL_SECONDS = 30 * 60  # 30 minutes
 
 # Re-export so the existing tests at tests/api/answer/services/test_continuation_service_pg.py
@@ -418,11 +420,12 @@ class ContinuationService:
                 pg_conv_id,
                 user,
                 messages=_make_serializable(messages),
-                pending_tool_calls=_make_serializable(pending_tool_calls),
+                pending_tool_calls=_make_serializable(stamp_approval_window(pending_tool_calls)),
                 tools_dict=_make_serializable(tools_dict),
                 tool_schemas=_make_serializable(tool_schemas),
                 agent_config=_make_serializable(agent_config),
                 client_tools=_make_serializable(client_tools) if client_tools else None,
+                ttl_seconds=approval_ttl_seconds(None),
             )
 
         logger.info(

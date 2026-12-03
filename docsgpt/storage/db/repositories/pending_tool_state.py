@@ -25,10 +25,17 @@ from typing import Optional, Sequence
 
 from sqlalchemy import Connection, text
 
+from docsgpt.agents.approval_window import ttl_seconds as approval_ttl_seconds
 from docsgpt.storage.db.base_repository import row_to_dict
 from docsgpt.storage.db.serialization import PGNativeJSONEncoder
 
-PENDING_STATE_TTL_SECONDS = 30 * 60  # 1800 seconds
+#: Fallback housekeeping TTL when the approval-window setting cannot be read.
+PENDING_STATE_TTL_SECONDS = 30 * 60
+
+
+def _configured_ttl_seconds() -> int:
+    """The storage row's TTL: the configured approval window, so the row outlives every deadline it grants."""
+    return approval_ttl_seconds(None)
 
 
 class PendingToolStateRepository:
@@ -46,7 +53,7 @@ class PendingToolStateRepository:
         tool_schemas: list,
         agent_config: dict,
         client_tools: list | None = None,
-        ttl_seconds: int = PENDING_STATE_TTL_SECONDS,
+        ttl_seconds: Optional[int] = None,
     ) -> dict:
         """Upsert pending tool state.
 
@@ -54,10 +61,15 @@ class PendingToolStateRepository:
         written as ``json``, which keeps their key order: a resumed turn
         replays them to the model, and a re-sorted tools block or tool call
         misses the provider prompt cache.
+
+        ``ttl_seconds`` bounds the storage row and defaults to the configured
+        approval window so a row that grants a multi-day window is not reaped
+        under the old fixed 30-minute housekeeping TTL.
         """
         now = datetime.now(timezone.utc)
+        ttl = ttl_seconds if ttl_seconds is not None else _configured_ttl_seconds()
         expires = datetime.fromtimestamp(
-            now.timestamp() + ttl_seconds, tz=timezone.utc,
+            now.timestamp() + ttl, tz=timezone.utc,
         )
 
         result = self._conn.execute(
@@ -260,7 +272,7 @@ class PendingToolStateRepository:
         self,
         conversation_id: str,
         user_id: str,
-        ttl_extension_seconds: int = PENDING_STATE_TTL_SECONDS,
+        ttl_extension_seconds: Optional[int] = None,
     ) -> bool:
         """Flip a ``resuming`` row back to ``pending`` so a retry can claim it.
 
@@ -281,11 +293,14 @@ class PendingToolStateRepository:
         flipping to ``pending`` also hides the row from
         :meth:`revert_stale_resuming`, which matches ``resuming`` only — so
         releasing the claim would REMOVE the rescue instead of speeding it up.
-        ``GREATEST`` so a failed resume can never shorten a healthy TTL.
+        ``GREATEST`` so a failed resume can never shorten a healthy TTL. The
+        extension defaults to the configured approval window, matching the
+        window the row was first saved with.
 
         Returns:
             True when a claim was released.
         """
+        extension = ttl_extension_seconds if ttl_extension_seconds is not None else _configured_ttl_seconds()
         result = self._conn.execute(
             text(
                 """
@@ -304,7 +319,7 @@ class PendingToolStateRepository:
             {
                 "conv_id": conversation_id,
                 "user_id": user_id,
-                "ttl": ttl_extension_seconds,
+                "ttl": extension,
             },
         )
         return result.rowcount > 0
@@ -312,9 +327,10 @@ class PendingToolStateRepository:
     def revert_stale_resuming(
         self,
         grace_seconds: int = 600,
-        ttl_extension_seconds: int = PENDING_STATE_TTL_SECONDS,
+        ttl_extension_seconds: Optional[int] = None,
     ) -> int:
         """Revert ``resuming`` rows older than ``grace_seconds`` to ``pending``; bump TTL."""
+        extension = ttl_extension_seconds if ttl_extension_seconds is not None else _configured_ttl_seconds()
         result = self._conn.execute(
             text(
                 """
@@ -328,7 +344,7 @@ class PendingToolStateRepository:
                       < clock_timestamp() - make_interval(secs => :grace)
                 """
             ),
-            {"grace": grace_seconds, "ttl": ttl_extension_seconds},
+            {"grace": grace_seconds, "ttl": extension},
         )
         return result.rowcount
 
