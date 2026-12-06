@@ -10,14 +10,21 @@ chunks are replaced only once every new one is stored
 (:func:`promote_staged_index`). Until then searches read the old index; a
 rebuild that fails leaves it as it was.
 
-The staged chunks of a rebuild that failed stay under the staging id: the
-next rebuild of the same chunks resumes from them (``ingest_chunk_progress``),
-and a rebuild of other chunks clears them first. Deleting the source clears
-them too (:func:`discard_staged_index`).
+Qdrant uses the same staging-id seam but the swap is generation-based
+(:mod:`docsgpt.vectorstore.qdrant_generation`): the rebuild writes an isolated
+new collection (a new generation), and ``QdrantStore.promote_staged`` verifies
+the chunks and metadata before atomically moving the visible-generation
+pointer; the previous generation is then removed with ownership guards.
+
+The staged chunks of a rebuild that failed stay under the staging id for
+stores that resume from them (``ingest_chunk_progress``); a Qdrant generation
+build is discarded by its cancel/cleanup path and reconciled on the next run.
+A rebuild of other chunks clears them first. Deleting the source clears them
+too (:func:`discard_staged_index`).
 
 Other stores keep the in-place rebuild: FAISS needs nothing more (a rebuild
 writes a new index file, stored whole when it is done), while MongoDB,
-Qdrant, Milvus and Elasticsearch can't move chunks to another id in one step.
+Milvus and Elasticsearch can't move chunks to another id in one step.
 """
 
 from __future__ import annotations

@@ -5,6 +5,12 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from docsgpt.core.settings import settings
 from docsgpt.vectorstore.base import BaseVectorStore
 from docsgpt.vectorstore.document_class import Document
+from docsgpt.vectorstore.qdrant_generation import (
+    BuildHandle,
+    QdrantGenerationManager,
+    is_staging_id,
+    staging_owner,
+)
 
 
 class QdrantStore(BaseVectorStore):
@@ -13,18 +19,58 @@ class QdrantStore(BaseVectorStore):
     Points carry a ``page_content`` payload plus a nested ``metadata`` object;
     every read is filtered to the store's ``source_id`` so one collection can
     hold many sources.
+
+    Full rebuilds use isolated generation collections
+    (:mod:`docsgpt.vectorstore.qdrant_generation`): a store built for the
+    ``<source_id>:staging`` id writes the new generation while the source's
+    live store keeps reading the previous one; :meth:`promote_staged` verifies
+    and atomically switches the visible generation. A store built for a plain
+    source id resolves the currently visible generation (or the legacy shared
+    collection when the source has never been rebuilt this way).
     """
 
     score_kind = "cosine_similarity"
 
-    def __init__(self, source_id: str = "", embeddings_key: Optional[str] = None):
+    def __init__(
+        self,
+        source_id: str = "",
+        embeddings_key: Optional[str] = None,
+        *,
+        client: Optional[Any] = None,
+        generation_manager: Optional[QdrantGenerationManager] = None,
+    ):
         super().__init__()
         from qdrant_client import QdrantClient, models
 
         self._models = models
-        self._source_id = str(source_id).replace("docsgpt/indexes/", "").rstrip("/")
-        self._collection = settings.QDRANT_COLLECTION_NAME
+        raw_source_id = str(source_id).replace("docsgpt/indexes/", "").rstrip("/")
+        self._base_collection = settings.QDRANT_COLLECTION_NAME
         self._embeddings = self._get_embeddings(settings.EMBEDDINGS_NAME, embeddings_key)
+
+        # Tests and the generation coordinator inject a shared/interruptible
+        # client; production builds one from the Qdrant settings.
+        self._client = client if client is not None else QdrantClient(**self._client_kwargs())
+        self._generation_manager = generation_manager
+        self._build_handle: Optional[BuildHandle] = None
+        self._is_builder = is_staging_id(raw_source_id)
+
+        if self._is_builder:
+            # The embed pipeline's full-rebuild writer. Opening the generation
+            # is deferred to the first wipe/write: a store constructed only to
+            # purge a discarded build (``discard_staged_index``) must not
+            # allocate a fresh collection just to delete it. Payloads are
+            # stamped with the OWNER source id, so verification and the source
+            # filter keep scoping the generation.
+            self._source_id = staging_owner(raw_source_id)
+            self._generation_manager = self._generation_manager or QdrantGenerationManager(
+                self._client,
+                base_collection=self._base_collection,
+                models=models,
+            )
+            self._collection = ""
+        else:
+            self._source_id = raw_source_id
+            self._collection = self._resolve_visible_collection()
 
         self._filter = models.Filter(
             must=[
@@ -34,8 +80,48 @@ class QdrantStore(BaseVectorStore):
                 )
             ]
         )
-        self._client = QdrantClient(**self._client_kwargs())
-        self._ensure_collection()
+        # A builder's generation collection is created/ensured by
+        # ``open_build`` (with the embedding width) on first use.
+        if not self._is_builder:
+            self._ensure_collection()
+
+    def _ensure_build(self) -> BuildHandle:
+        """Open (or reuse) this builder's isolated generation collection."""
+        if self._build_handle is None:
+            self._build_handle = self._manager().open_build(
+                self._source_id, vector_size=self._dimension()
+            )
+            self._collection = self._build_handle.build_collection
+        return self._build_handle
+
+    def _resolve_visible_collection(self) -> str:
+        """The collection a live store reads/writes for this source.
+
+        A promoted generation leaves a state pointer; a source without one
+        lives in the legacy shared collection. Any control-plane error falls
+        back to the legacy collection so a lookup never fails over the
+        generation resolver.
+        """
+        try:
+            manager = self._generation_manager or QdrantGenerationManager(
+                self._client,
+                base_collection=self._base_collection,
+                models=self._models,
+            )
+            self._generation_manager = manager
+            return manager.visible_collection(self._source_id)
+        except Exception as err:  # noqa: BLE001 - availability over generation routing
+            logging.debug("Resolving the Qdrant generation of %s failed: %s", self._source_id, err)
+            return self._base_collection
+
+    def _manager(self) -> QdrantGenerationManager:
+        if self._generation_manager is None:
+            self._generation_manager = QdrantGenerationManager(
+                self._client,
+                base_collection=self._base_collection,
+                models=self._models,
+            )
+        return self._generation_manager
 
     @staticmethod
     def _client_kwargs() -> Dict[str, Any]:
@@ -141,6 +227,8 @@ class QdrantStore(BaseVectorStore):
         texts = list(texts)
         if not texts:
             return []
+        if self._is_builder:
+            self._ensure_build()
         metadatas = list(metadatas or [{} for _ in texts])
         vectors = self._embeddings.embed_documents(texts)
 
@@ -165,11 +253,58 @@ class QdrantStore(BaseVectorStore):
         pass
 
     def delete_index(self, *args, **kwargs):
-        """Delete every point belonging to this source."""
+        """Delete this source's index footprint.
+
+        A generation builder store (``<source_id>:staging``) wipes only the
+        isolated build collection's points — the fresh staged run's own data.
+        A live store removes every generation collection owned by the source,
+        its visible-generation state point and its points in the legacy shared
+        collection; cleanup is ownership-guarded so another source or a newer
+        generation is never touched.
+        """
+        if self._is_builder:
+            # A fresh staged run wipes its own isolated build collection.
+            self._ensure_build()
+            return self._delete_scoped_points()
+        return self._manager().delete_source(self._source_id)
+
+    def _delete_scoped_points(self):
+        """Delete every point matching this store's source filter."""
         return self._client.delete(
             collection_name=self._collection,
             points_selector=self._models.FilterSelector(filter=self._filter),
         )
+
+    def purge_index(self, batch_size: int = 1000) -> Optional[int]:
+        """Purge through the generation lifecycle.
+
+        The staged-rebuild discard path builds a ``<source_id>:staging`` store
+        and calls this: its temporary generation collection is dropped and the
+        visible (old) generation is kept. A live store purges its whole source
+        footprint via :meth:`delete_index`.
+        """
+        if self._is_builder:
+            return self._manager().discard_build(self._source_id)
+        return super().purge_index(batch_size)
+
+    def promote_staged(self, staging_id: str, expected: Optional[int] = None) -> int:
+        """Swap a full rebuild's verified generation in as the visible one.
+
+        The embed pipeline wrote the new chunks into the builder collection
+        opened for ``staging_id`` (``<source_id>:staging``). The generation
+        manager verifies the chunk count and every payload's metadata, performs
+        the atomic visible-pointer switch and removes the previous generation.
+
+        Args:
+            staging_id: The staging id the rebuild embedded under.
+            expected: How many chunks the rebuild embedded; a mismatch raises
+                :class:`StagedIndexIncomplete` and keeps the live index.
+
+        Returns:
+            The number of chunks promoted.
+        """
+        result = self._manager().promote_build(self._source_id, expected=expected)
+        return result.chunks
 
     def get_chunks(self) -> List[Dict[str, Any]]:
         """Return every chunk stored for this source."""
